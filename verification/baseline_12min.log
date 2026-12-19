@@ -1,0 +1,84 @@
+start 2026-12-19T17:05:51.5952969+06:00 pid=22196
+widget=0x60320
+curl=C:\WINDOWS\system32\curl.exe
+t=  0 phase=closed           traffic=False popupVis=False cpu%=    0 ws=55.2 priv=31.1 gdi=54 user=30 thr=10 hnd=481
+t= 10 phase=closed           traffic=False popupVis=False cpu%=1.373 ws=55.2 priv=31.1 gdi=54 user=30 thr=10 hnd=481
+t= 20 phase=closed           traffic=False popupVis=False cpu%=1.069 ws=55.2 priv=31.1 gdi=54 user=30 thr=10 hnd=481
+t= 31 phase=closed           traffic=False popupVis=False cpu%=1.223 ws=55.2 priv=31.1 gdi=54 user=29 thr=10 hnd=483
+t= 41 phase=closed           traffic=False popupVis=False cpu%=1.529 ws=52.8 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t= 51 phase=closed           traffic=False popupVis=False cpu%=1.226 ws=52.8 priv=31.1 gdi=54 user=29 thr=10 hnd=483
+t= 61 phase=closed           traffic=False popupVis=False cpu%=1.073 ws=52.8 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t= 72 phase=closed           traffic=False popupVis=False cpu%=0.612 ws=52.8 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t= 82 phase=closed           traffic=False popupVis=False cpu%=0.768 ws=53.3 priv=31.5 gdi=54 user=29 thr=10 hnd=483
+t= 92 phase=closed           traffic=False popupVis=False cpu%=2.142 ws=52.8 priv=31.1 gdi=54 user=29 thr=10 hnd=483
+t=102 phase=closed           traffic=False popupVis=False cpu%=1.676 ws=52.8 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t=112 phase=closed           traffic=False popupVis=False cpu%= 0.46 ws=52.8 priv=31.1 gdi=54 user=29 thr=10 hnd=483
+t=123 phase=closed           traffic=False popupVis=False cpu%=0.916 ws=52.8 priv=31.1 gdi=54 user=30 thr=10 hnd=481
+t=133 phase=closed           traffic=False popupVis=False cpu%=1.073 ws=52.8 priv=31.1 gdi=54 user=29 thr=10 hnd=481
+t=143 phase=closed           traffic=False popupVis=False cpu%=1.379 ws=52.9 priv=31.1 gdi=54 user=29 thr=10 hnd=481
+t=153 phase=closed           traffic=False popupVis=False cpu%=0.916 ws=52.9 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t=163 phase=closed           traffic=False popupVis=False cpu%=1.533 ws=52.9 priv=31.1 gdi=54 user=29 thr=10 hnd=483
+t=174 phase=closed           traffic=False popupVis=False cpu%=1.986 ws=52.9 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+toggle1 at t=180 visible=True
+t=184 phase=open             traffic=False popupVis=True  cpu%=4.772 ws=53 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=194 phase=open             traffic=False popupVis=True  cpu%= 1.68 ws=53.1 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=205 phase=open             traffic=False popupVis=True  cpu%=1.988 ws=52.9 priv=31 gdi=54 user=30 thr=10 hnd=483
+t=215 phase=open             traffic=False popupVis=True  cpu%=2.143 ws=53.1 priv=31.2 gdi=54 user=30 thr=10 hnd=483
+t=225 phase=open             traffic=False popupVis=True  cpu%=1.529 ws=53.1 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=235 phase=open             traffic=False popupVis=True  cpu%=1.224 ws=53.1 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=245 phase=open             traffic=False popupVis=True  cpu%=1.842 ws=53.1 priv=31.2 gdi=54 user=30 thr=10 hnd=483
+t=256 phase=open             traffic=False popupVis=True  cpu%=1.837 ws=53.1 priv=31.1 gdi=54 user=30 thr=9 hnd=481
+t=266 phase=open             traffic=False popupVis=True  cpu%= 1.68 ws=53.1 priv=31.1 gdi=54 user=30 thr=9 hnd=481
+t=276 phase=open             traffic=False popupVis=True  cpu%=1.836 ws=52.9 priv=31 gdi=54 user=30 thr=10 hnd=481
+t=286 phase=open             traffic=False popupVis=True  cpu%=2.442 ws=53.1 priv=31.4 gdi=54 user=31 thr=10 hnd=481
+t=297 phase=open             traffic=False popupVis=True  cpu%=2.442 ws=53.1 priv=31.3 gdi=54 user=30 thr=10 hnd=481
+t=307 phase=open             traffic=False popupVis=True  cpu%=1.838 ws=53 priv=31.1 gdi=54 user=31 thr=10 hnd=483
+t=317 phase=open             traffic=False popupVis=True  cpu%= 1.53 ws=53 priv=31.1 gdi=54 user=30 thr=10 hnd=483
+t=327 phase=open             traffic=False popupVis=True  cpu%=1.987 ws=53 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=337 phase=open             traffic=False popupVis=True  cpu%=1.995 ws=53 priv=31.3 gdi=54 user=31 thr=10 hnd=483
+t=348 phase=open             traffic=False popupVis=True  cpu%=1.826 ws=52.5 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=358 phase=open             traffic=False popupVis=True  cpu%= 1.53 ws=52.6 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+close1 at t=360 visible=False
+t=368 phase=closed_again     traffic=False popupVis=False cpu%=1.676 ws=52.6 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=378 phase=closed_again     traffic=False popupVis=False cpu%=1.223 ws=52.6 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=389 phase=closed_again     traffic=False popupVis=False cpu%=1.071 ws=52.6 priv=31.3 gdi=54 user=29 thr=10 hnd=481
+t=399 phase=closed_again     traffic=False popupVis=False cpu%=1.678 ws=52.6 priv=31.3 gdi=54 user=30 thr=10 hnd=481
+t=409 phase=closed_again     traffic=False popupVis=False cpu%=1.221 ws=52.6 priv=31.3 gdi=54 user=29 thr=10 hnd=481
+t=419 phase=closed_again     traffic=False popupVis=False cpu%=1.982 ws=52.6 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+traffic start at t=420
+t=430 phase=traffic_closed   traffic=True  popupVis=False cpu%=2.581 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=440 phase=traffic_closed   traffic=True  popupVis=False cpu%=1.535 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=450 phase=traffic_closed   traffic=True  popupVis=False cpu%=1.693 ws=53.3 priv=31.8 gdi=54 user=30 thr=10 hnd=483
+t=460 phase=traffic_closed   traffic=True  popupVis=False cpu%=1.849 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=470 phase=traffic_closed   traffic=True  popupVis=False cpu%= 1.54 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=480 phase=traffic_closed   traffic=True  popupVis=False cpu%=2.153 ws=53.1 priv=31.7 gdi=54 user=30 thr=10 hnd=483
+t=490 phase=traffic_closed   traffic=True  popupVis=False cpu%=1.078 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=501 phase=traffic_closed   traffic=True  popupVis=False cpu%=1.539 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=511 phase=traffic_closed   traffic=True  popupVis=False cpu%=2.309 ws=52.7 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=521 phase=traffic_closed   traffic=True  popupVis=False cpu%=2.313 ws=53.2 priv=31.7 gdi=54 user=30 thr=9 hnd=481
+t=531 phase=traffic_closed   traffic=True  popupVis=False cpu%=2.153 ws=52.9 priv=31.3 gdi=54 user=30 thr=9 hnd=481
+toggle2 at t=540 visible=True
+t=541 phase=traffic_open     traffic=True  popupVis=True  cpu%=3.448 ws=52.8 priv=31.3 gdi=54 user=31 thr=10 hnd=481
+t=552 phase=traffic_open     traffic=True  popupVis=True  cpu%= 2.31 ws=52.8 priv=31.3 gdi=54 user=31 thr=10 hnd=481
+t=562 phase=traffic_open     traffic=True  popupVis=True  cpu%= 2.31 ws=53.1 priv=31.5 gdi=54 user=31 thr=10 hnd=481
+t=572 phase=traffic_open     traffic=True  popupVis=True  cpu%=1.689 ws=52.9 priv=31.3 gdi=54 user=31 thr=10 hnd=483
+t=582 phase=traffic_open     traffic=True  popupVis=True  cpu%=2.613 ws=52.9 priv=31.3 gdi=54 user=31 thr=10 hnd=483
+t=592 phase=traffic_open     traffic=True  popupVis=True  cpu%=2.466 ws=52.9 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=602 phase=traffic_open     traffic=True  popupVis=True  cpu%=2.298 ws=52.8 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+t=613 phase=traffic_open     traffic=True  popupVis=True  cpu%=2.298 ws=52.9 priv=31.2 gdi=54 user=31 thr=10 hnd=483
+traffic end at t=620
+t=623 phase=traffic_closed_after traffic=False popupVis=True  cpu%=2.408 ws=53.4 priv=31.8 gdi=54 user=30 thr=10 hnd=483
+t=633 phase=traffic_closed_after traffic=False popupVis=True  cpu%=2.761 ws=52.9 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=643 phase=traffic_closed_after traffic=False popupVis=True  cpu%=1.688 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=654 phase=traffic_closed_after traffic=False popupVis=True  cpu%=1.683 ws=52.9 priv=31.2 gdi=54 user=30 thr=9 hnd=481
+close2 at t=660 visible=False
+t=664 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.687 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=481
+t=674 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.831 ws=52.8 priv=31.3 gdi=54 user=29 thr=10 hnd=481
+t=684 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.377 ws=52.8 priv=31.3 gdi=54 user=29 thr=10 hnd=481
+t=694 phase=traffic_closed_after traffic=False popupVis=False cpu%=0.766 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=705 phase=traffic_closed_after traffic=False popupVis=False cpu%=0.459 ws=52.8 priv=31.3 gdi=54 user=29 thr=10 hnd=483
+t=715 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.221 ws=52.8 priv=31.3 gdi=54 user=29 thr=10 hnd=483
+t=725 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.526 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=735 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.678 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+t=746 phase=traffic_closed_after traffic=False popupVis=False cpu%=1.985 ws=52.8 priv=31.3 gdi=54 user=30 thr=10 hnd=483
+done 2026-12-19T17:18:21.8932549+06:00

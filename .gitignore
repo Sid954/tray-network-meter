@@ -1,0 +1,24 @@
+# Build output
+*.o
+*.obj
+*.dll
+*.exe
+*.exp
+*.lib
+*.pdb
+*.ilk
+build/
+dist/
+out/
+standalone/build/
+
+# Editor / OS noise
+.vs/
+.vscode/
+*.user
+*.swp
+Thumbs.db
+desktop.ini
+
+# Packaging intermediates
+packaging/build/

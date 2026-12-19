@@ -1,0 +1,8 @@
+# The build concatenates src\*.inc byte-for-byte into tray-network-meter.wh.cpp and the
+# sections carry mixed line endings plus base64 font data: never convert line endings.
+* -text
+*.png binary
+*.exe binary
+*.dll binary
+*.o binary
+*.obj binary
