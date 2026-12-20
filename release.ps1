@@ -10,7 +10,7 @@
 #   tray-network-meter.wh.cpp             Windhawk mod source
 #   TrayNetworkMeter.exe                  raw standalone exe (not published, used as input)
 param(
-    [string]$Version = "1.3.1",
+    [string]$Version = "1.3.2",
     [switch]$Publish,
     [switch]$SkipBuild
 )

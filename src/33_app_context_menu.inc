@@ -1008,13 +1008,42 @@ static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
             return 0;
         }
-        case APP_WM_SPEED:
+        case APP_WM_SPEED: {
             // A speed test started, changed phase or finished on its worker thread.
             if (g_popupVisible) {
                 StartPopupAnim(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            // One toast per finished job (single test, Test all or Ping all), shown on the UI
+            // thread once the worker has published the final state.
+            static int speedToastSeq = 0;
+            const int seq = g_speedFinishSeq.load();
+            if (seq != speedToastSeq) {
+                speedToastSeq = seq;
+                const int kind = g_speedJobKind.load();
+                std::wstring note;
+                {
+                    std::lock_guard<std::mutex> lock(g_speedMx);
+                    note = g_speedNote;
+                }
+                const bool canceled = note == L"Speed test canceled";
+                const bool failed = canceled || note.find(L"did not respond") != std::wstring::npos ||
+                                    note.find(L"failed") != std::wstring::npos ||
+                                    note.find(L"rate limited") != std::wstring::npos;
+                std::wstring msg;
+                if (kind == SPEED_JOB_SINGLE)
+                    msg = canceled ? L"Speed test canceled" : (note.empty() ? L"Speed test complete" : L"Speed test finished \u00B7 " + note);
+                else if (kind == SPEED_JOB_ALL)
+                    msg = canceled ? L"Speed test canceled" : (note.empty() ? L"All speed tests finished" : L"All speed tests finished \u00B7 " + note);
+                else if (kind == SPEED_JOB_LATENCY)
+                    msg = canceled ? L"Ping canceled" : (note.empty() ? L"Ping all finished" : L"Ping all finished \u00B7 " + note);
+                if (!msg.empty() && g_popupVisible) {
+                    TriggerToast(hwnd, msg, !failed, failed ? 3.4f : 3.0f);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             return 0;
+        }
         case APP_WM_CAPALERT: {
             int level = g_capAlertEvent.exchange(0);
             if (level > 0 && g_popupVisible) ShowCapAlertToast(hwnd, level, GetSettings());

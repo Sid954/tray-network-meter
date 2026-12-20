@@ -400,7 +400,7 @@ static bool UpdateSha256File(const std::wstring& path, std::string& hexOut, std:
         if (openAlg(&alg, L"SHA256", nullptr, 0) < 0 || !alg) { alg = nullptr; err = L"SHA-256 is unavailable"; break; }
         ULONG objLen = 0, hashLen = 0, got = 0;
         if (getProp(alg, L"ObjectLength", (unsigned char*)&objLen, sizeof(objLen), &got, 0) < 0 || objLen == 0 || objLen > 8192 ||
-            getProp(alg, L"HashLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
+            getProp(alg, L"HashDigestLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
             err = L"SHA-256 is unavailable";
             break;
         }

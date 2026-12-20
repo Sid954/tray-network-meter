@@ -20,7 +20,7 @@
 #define WH_MOD_ID L"local@tray-network-meter"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.3.1"
+#define WH_MOD_VERSION L"1.3.2"
 #endif
 
 #include "tnm_shim.h"

@@ -11,7 +11,7 @@
 //      PROBE_S100  DPI scale percent (default 100; 150 renders a crisp 150% pill)
 #define TNM_STANDALONE 1
 #define WH_MOD_ID L"tray-network-meter"
-#define WH_MOD_VERSION L"1.3.1"
+#define WH_MOD_VERSION L"1.3.2"
 #include "standalone/tnm_shim.h"
 void TNM_TraySetVisible(bool) {}
 void TNM_UiThreadExiting() {}

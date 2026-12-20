@@ -1205,19 +1205,19 @@ static void TestRound8() {
         const int rKind = findTarget(S0, SET_W_KIND), rWifi = findTarget(S0, SET_W_WIFI_TIP);
         CHECK(rKind >= 0 && rWifi >= 0 && rWifi > rKind);
         if (rKind >= 0) {
-            CHECK(S0.rows[rKind].section == L"Widget" && S0.rows[rKind].ctl == CTL_CHOICE);
+            CHECK(S0.rows[rKind].section == L"Taskbar pill" && S0.rows[rKind].ctl == CTL_CHOICE);
             CHECK(S0.rows[rKind].value == KindName(before.kind));
         }
-        if (rWifi >= 0) CHECK(S0.rows[rWifi].section == L"Widget" && S0.rows[rWifi].ctl == CTL_TOGGLE);
-        // widget rows sit together, directly after the Animation rows and before Dashboard
+        if (rWifi >= 0) CHECK(S0.rows[rWifi].section == L"Taskbar pill" && S0.rows[rWifi].ctl == CTL_TOGGLE);
+        // widget rows sit together in the Taskbar pill section, after the Animation and Dashboard rows
         const int rAnim = findTarget(S0, SET_TOAST_SECONDS), rDash = findTarget(S0, SET_START_TAB);
-        CHECK(rAnim >= 0 && rDash >= 0 && rKind > rAnim && rDash > rWifi && rWifi > rKind);
-        // the Widget section holds the view choice, auto-dim and the Wi-Fi tooltip switch
+        CHECK(rAnim >= 0 && rDash >= 0 && rKind > rAnim && rKind > rDash && rWifi > rKind);
+        // the Taskbar pill section holds the view choice, the Wi-Fi tooltip switch and auto-dim
         {
             int widgetRows = 0;
-            for (const SetRow& r : S0.rows) if (r.section == L"Widget") widgetRows++;
+            for (const SetRow& r : S0.rows) if (r.section == L"Taskbar pill") widgetRows++;
             CHECK(widgetRows == 3);
-            CHECK(findTarget(S0, SET_AUTO_DIM) > rKind && findTarget(S0, SET_AUTO_DIM) < rDash);
+            CHECK(findTarget(S0, SET_AUTO_DIM) > rWifi);
         }
 
         // Wi-Fi tooltip toggle flips the pref and its atomic
@@ -4010,7 +4010,7 @@ static void TestRound16() {
         CHECK(iPinRow >= 0 && iThemeRow >= 0);
         if (iPinRow >= 0 && iThemeRow >= 0) {
             CHECK(S.rows[(size_t)iPinRow].section == L"Dashboard" && S.rows[(size_t)iPinRow].ctl == CTL_TOGGLE);
-            CHECK(S.rows[(size_t)iThemeRow].section == L"Dashboard" && S.rows[(size_t)iThemeRow].ctl == CTL_CHOICE);
+            CHECK(S.rows[(size_t)iThemeRow].section == L"Appearance" && S.rows[(size_t)iThemeRow].ctl == CTL_CHOICE);
             CHECK(iStartRow < 0 || (iPinRow < iStartRow && iThemeRow < iStartRow));
             // "Pin on top" reflects the pinned state.
             const bool oP = g_pinned.load();
@@ -4024,7 +4024,7 @@ static void TestRound16() {
             // the Theme row names the current theme
             for (int i = 0; i < (int)S.rows.size(); i++) if (S.rows[(size_t)i].target == SET_THEME) {
                 const std::wstring& v = S.rows[(size_t)i].value;
-                CHECK(v == L"Pitch Black" || v == L"White" || v == L"Auto");
+                CHECK(v == L"Pitch Black" || v == L"Coffee White" || v == L"Auto");
                 break;
             }
         }
@@ -4947,6 +4947,15 @@ static void TestUpdater() {
         CHECK(UpdateVerifyDownloaded(okMod, UpdateEdition::Mod, err));
         CHECK(!UpdateVerifyDownloaded(badMod, UpdateEdition::Mod, err) && !err.empty());
         CHECK(!UpdateVerifyDownloaded(dir + L"\\missing.exe", UpdateEdition::Installed, err));
+        // SHA-256 of a downloaded file ("abc") matches the published SHA-256 test vector.
+        {
+            const std::wstring abc = dir + L"\\abc.bin";
+            CHECK(writeFile(abc, "abc", 3));
+            std::string hex;
+            CHECK(UpdateSha256File(abc, hex, err));
+            CHECK(hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+            DeleteFileW(abc.c_str());
+        }
         DeleteFileW(okExe.c_str()); DeleteFileW(badExe.c_str());
         DeleteFileW(okMod.c_str()); DeleteFileW(badMod.c_str());
         RemoveDirectoryW(dir.c_str());
@@ -4977,6 +4986,25 @@ static void TestUpdater() {
             }
         }
         CHECK(foundCheck && foundAuto);
+        // Settings are grouped: each section is contiguous, Appearance leads and About closes it
+        {
+            std::vector<std::wstring> seen;
+            bool contiguous = true, foundAuthor = false, foundGithub = false;
+            std::wstring prev;
+            for (const SetRow& r : rows) {
+                if (r.section != prev) {
+                    for (const std::wstring& s : seen) if (s == r.section) contiguous = false;
+                    seen.push_back(r.section);
+                    prev = r.section;
+                }
+                if (r.target == SET_ABOUT_AUTHOR) { foundAuthor = true; CHECK(r.section == L"About" && r.ctl == CTL_BUTTON && !r.value.empty()); }
+                if (r.target == SET_ABOUT_GITHUB) { foundGithub = true; CHECK(r.section == L"About" && r.ctl == CTL_BUTTON && !r.value.empty()); }
+            }
+            CHECK(contiguous);
+            CHECK(foundAuthor && foundGithub);
+            CHECK(rows.front().section == L"Appearance" && rows.back().section == L"About");
+            CHECK(seen.size() >= 4 && seen[0] == L"Appearance" && seen[1] == L"Animations" && seen[2] == L"Dashboard" && seen[3] == L"Taskbar pill");
+        }
         // Updates.AutoUpdate schema value flows into Settings.autoUpdate
         {
             std::lock_guard<std::mutex> l(whstub::Mx());

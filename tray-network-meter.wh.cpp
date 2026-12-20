@@ -2,7 +2,7 @@
 // @id              tray-network-meter
 // @name            Tray Network Meter
 // @description     Live download/upload speed beside the system tray, with a modern dashboard for today's graph, per-app & service usage, daily history, monthly breakdown, data cap and CSV export.
-// @version         1.3.1
+// @version         1.3.2
 // @author          Sid
 // @include         explorer.exe
 // @architecture    x86-64
@@ -6987,6 +6987,8 @@ static std::vector<SpeedResult> g_speedHistory;
 static_assert(kSpeedHistoryMax > 0, "speed history keeps at least one result");
 static std::atomic<int> g_speedPhase{SPEED_IDLE};
 static std::atomic<bool> g_speedRunning{false};
+static std::atomic<int> g_speedJobKind{-1};    // kind of the current/last job (SPEED_JOB_*)
+static std::atomic<int> g_speedFinishSeq{0};   // bumped when a job finishes, so the UI can toast once
 static std::atomic<bool> g_speedCancel{false};
 static std::atomic<uint64_t> g_speedPhaseStart{0};
 static std::atomic<uint64_t> g_speedPhaseBytes{0};
@@ -7860,6 +7862,7 @@ static void SpeedJobFinish(const std::wstring& note, int rateSrc = -1) {
     g_speedSweep.store(false);
     g_regionSweep.store(false);
     g_speedRunning.store(false);
+    g_speedFinishSeq.fetch_add(1);
     SpeedPostChanged();
 }
 
@@ -8232,6 +8235,7 @@ static bool StartSpeedJob(int kind, int srcIdx, bool forceAll = false) {
     // stored tester result, latency result and saved headline is dropped before the first tester runs.
     if (kind == SPEED_JOB_ALL && forceAll) SpeedClearAllResults();
     WidgetClearTestResultFlash();  // a new job replaces any result flash still on screen
+    g_speedJobKind.store(kind);
     g_speedCancel.store(false);
     {
         std::lock_guard<std::mutex> lock(g_speedMx);
@@ -8925,8 +8929,12 @@ static PopupLayout BuildPopupLayoutFor(REAL W, REAL H, REAL s, int tabOverride =
         const REAL shareW = 92.0f * s * tz;
         if (g_speedSubView == 1) {
             L.speedPingBtn = RectF(m, y, pingW, ctlH);
-            if (g_speedRunning.load()) L.speedRunBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, runW, ctlH);
-            L.speedShareBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, shareW, ctlH);
+            REAL sx = L.speedPingBtn.GetRight() + ctlGap;
+            if (g_speedRunning.load()) {
+                L.speedRunBtn = RectF(sx, y, runW, ctlH);
+                sx = L.speedRunBtn.GetRight() + ctlGap;
+            }
+            L.speedShareBtn = RectF(sx, y, shareW, ctlH);
         } else if (g_speedSubView == 2) {
             // History: Run test starts a measurement of the selected tester; Clear history wipes the log.
             L.speedRunBtn = RectF(m, y, runW, ctlH);
@@ -11604,6 +11612,7 @@ enum SetTarget {
     // Round 9: one widget view choice + the Wi-Fi tooltip line.
     SET_W_KIND, SET_W_WIFI_TIP,
     SET_OPEN_WINDHAWK, SET_CHECK_UPDATE, SET_UPDATE_NOTES,
+    SET_ABOUT_AUTHOR, SET_ABOUT_GITHUB,
     // v1.3.0: idle dim, metered/battery awareness, billing cycle, notifications, diagnostics, backups.
     SET_AUTO_DIM, SET_PAUSE_METERED, SET_PAUSE_BATTERY, SET_BILLING_DAY,
     SET_NOTIFY_UPDATES, SET_QUIET_ENABLED, SET_QUIET_FROM, SET_QUIET_TO,
@@ -11703,34 +11712,70 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         return L" \u00B7 used " + FormatBytes(bytes);
     };
     wchar_t buf[64];
-
-    // Display
-    swprintf(buf, 64, L"%d%%", p.textScale);
-    add(L"Display", L"Text size", L"Scales every label in the dashboard", CTL_SLIDER, SET_TEXT_SCALE, -1, buf, false, fracOf(p.textScale, 85, 150), 85, 150, 5);
-    add(L"Display", L"Text sharpness", L"ClearType uses sub-pixel hinting for crisper small text", CTL_CHOICE, SET_TEXT_QUALITY, -1,
-        p.textQuality == 0 ? L"ClearType" : L"Smooth");
     Settings schemaSet = GetSettings();
-    std::wstring defaultFont = ResolveFontFamily(schemaSet.fontFamily);
-    add(L"Display", L"Dashboard font", L"Installed font name; empty uses bundled Instrument Sans (numbers: JetBrains Mono)", CTL_TEXT, SET_FONT, -1, p.fontFamily,
+
+    // Appearance: theme, text, font and transparency of the pill and dashboard.
+    {
+        const ThemeMode tm = schemaSet.theme;
+        add(L"Appearance", L"Theme", L"Pitch Black (flat dark design), Coffee White (light) or Follow Windows", CTL_CHOICE, SET_THEME, -1,
+            tm == ThemeMode::Dark ? L"Pitch Black" : (tm == ThemeMode::Light ? L"Coffee White" : L"Auto"));
+    }
+    swprintf(buf, 64, L"%d%%", p.textScale);
+    add(L"Appearance", L"Text size", L"Scales every label in the dashboard", CTL_SLIDER, SET_TEXT_SCALE, -1, buf, false, fracOf(p.textScale, 85, 150), 85, 150, 5);
+    add(L"Appearance", L"Text sharpness", L"ClearType uses sub-pixel hinting for crisper small text", CTL_CHOICE, SET_TEXT_QUALITY, -1,
+        p.textQuality == 0 ? L"ClearType" : L"Smooth");
+    const std::wstring defaultFont = ResolveFontFamily(schemaSet.fontFamily);
+    add(L"Appearance", L"Dashboard font", L"Installed font name; empty uses bundled Instrument Sans (numbers: JetBrains Mono)", CTL_TEXT, SET_FONT, -1, p.fontFamily,
         false, 0.0f, 0, 0, 1, defaultFont);
-    add(L"Display", L"Reset look & animation", L"Back to default text, font, animation, opacity and widget view settings (limits are kept)", CTL_BUTTON, SET_RESET_LOOK, -1, L"Reset");
+    swprintf(buf, 64, L"%d%%", p.popupOpacity);
+    add(L"Appearance", L"Window opacity", L"Transparency of the dashboard window", CTL_SLIDER, SET_OPACITY, -1, buf, false, fracOf(p.popupOpacity, 60, 100), 60, 100, 5);
+#ifdef TNM_STANDALONE
+    {
+        auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
+        const std::wstring tc = sStr(L"Appearance.TextColor");
+        add(L"Appearance", L"Text colour", L"#RRGGBB override for text; empty keeps the theme colour", CTL_TEXT, SET_TNM_TEXTCOLOR, -1, tc,
+            false, 0.0f, 0, 0, 1, L"Theme default, e.g. #ECEEF0");
+        const std::wstring dc = sStr(L"Appearance.DownloadColor");
+        add(L"Appearance", L"Download colour", L"#RRGGBB override for the download figure; empty keeps the theme accent", CTL_TEXT, SET_TNM_DOWNCOLOR, -1, dc,
+            false, 0.0f, 0, 0, 1, L"Theme default, e.g. #5CC8B4");
+        const std::wstring uc = sStr(L"Appearance.UploadColor");
+        add(L"Appearance", L"Upload colour", L"#RRGGBB override for the upload figure; empty keeps the theme accent", CTL_TEXT, SET_TNM_UPCOLOR, -1, uc,
+            false, 0.0f, 0, 0, 1, L"Theme default, e.g. #E5A84B");
+    }
+#endif
+    add(L"Appearance", L"Reset look & animation", L"Back to default text, font, animation, opacity and widget view settings (limits and hotkeys are kept)", CTL_BUTTON, SET_RESET_LOOK, -1, L"Reset");
 
-    // Animation
-    add(L"Animation", L"Animations", L"Animate tabs, charts, hovers and the opening dashboard", CTL_TOGGLE, SET_ANIM_ENABLED, -1, L"", p.animEnabled != 0);
-    add(L"Animation", L"Slide between tabs", L"Tabs slide up or down in the direction you navigate", CTL_TOGGLE, SET_ANIM_TABS, -1, L"", p.animTabs != 0);
+    // Animations
+    add(L"Animations", L"Animations", L"Animate tabs, charts, hovers and the opening dashboard", CTL_TOGGLE, SET_ANIM_ENABLED, -1, L"", p.animEnabled != 0);
+    add(L"Animations", L"Slide between tabs", L"Tabs slide up or down in the direction you navigate", CTL_TOGGLE, SET_ANIM_TABS, -1, L"", p.animTabs != 0);
     swprintf(buf, 64, L"%d%%", p.animSpeed);
-    add(L"Animation", L"Animation speed", L"Multiplier for every transition", CTL_SLIDER, SET_ANIM_SPEED, -1, buf, false, fracOf(p.animSpeed, 50, 200), 50, 200, 10);
+    add(L"Animations", L"Animation speed", L"Multiplier for every transition", CTL_SLIDER, SET_ANIM_SPEED, -1, buf, false, fracOf(p.animSpeed, 50, 200), 50, 200, 10);
     swprintf(buf, 64, L"%d s", p.toastSeconds);
-    add(L"Animation", L"Notification duration", L"How long in-app messages stay on screen", CTL_SLIDER, SET_TOAST_SECONDS, -1, buf, false, fracOf(p.toastSeconds, 1, 10), 1, 10, 1);
+    add(L"Animations", L"Notification duration", L"How long in-app messages stay on screen", CTL_SLIDER, SET_TOAST_SECONDS, -1, buf, false, fracOf(p.toastSeconds, 1, 10), 1, 10, 1);
 
-    // Widget (round 9): the pill shows the view picked here; it never changes view on its own.
+    // Dashboard window
+    add(L"Dashboard", L"Pin on top", L"Keep the dashboard above other windows; also stops it closing when it loses focus", CTL_TOGGLE, SET_PIN, -1, L"", g_pinned.load());
+    add(L"Dashboard", L"Start on", L"Tab shown when the dashboard opens", CTL_CHOICE, SET_START_TAB, -1, kStartTabNames[ClampInt(p.startTab, 0, 5)]);
+    add(L"Dashboard", L"Global hotkeys", L"Ctrl+Alt+N dashboard \u00B7 Ctrl+Alt+P pause \u00B7 Ctrl+Alt+S speed test (skipped if another app owns the shortcut)",
+        CTL_TOGGLE, SET_HOTKEYS, -1, L"", p.hotkeys != 0);
+
+    // Taskbar pill (round 9): the pill shows the view picked here; it never changes view on its own.
     // Middle-click, the wheel and the right-click menu switch between the same views.
     {
         const int curKind = ClampInt((int)schemaSet.kind, 0, kWidgetKindCount - 1);
-        add(L"Widget", L"Widget view", L"What the taskbar pill shows. Middle-click, the mouse wheel or the right-click menu switch it too. A running speed test, its short result flash, No internet and Paused still take over while they apply", CTL_CHOICE, SET_W_KIND, -1, KindName((WidgetKind)curKind));
+        add(L"Taskbar pill", L"Widget view", L"What the taskbar pill shows. Middle-click, the mouse wheel or the right-click menu switch it too. A running speed test, its short result flash, No internet and Paused still take over while they apply", CTL_CHOICE, SET_W_KIND, -1, KindName((WidgetKind)curKind));
     }
-    add(L"Widget", L"Wi-Fi details in tooltip", L"Show SSID, band, link speed and signal on hover; the line turns amber/red when the signal is weak", CTL_TOGGLE, SET_W_WIFI_TIP, -1, L"", p.wWifiTip != 0);
-    add(L"Widget", L"Dim pill when idle", L"Fade the pill while no traffic is flowing and the pointer is away; hover or click brings it back. Drag the pill along the taskbar to move it", CTL_CHOICE, SET_AUTO_DIM, -1,
+#ifdef TNM_STANDALONE
+    {
+        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
+        add(L"Taskbar pill", L"Pill visible", L"Off hides the pill; the tray icon stays and can bring it back", CTL_TOGGLE, SET_TNM_SHOWPILL, -1, L"", !g_hiddenByUser.load());
+        add(L"Taskbar pill", L"Show pill at launch", L"Off starts with only the tray icon; turn the pill back on any time", CTL_TOGGLE, SET_TNM_STARTENABLED, -1, L"", sInt(L"Behavior.StartEnabled") != 0);
+        add(L"Taskbar pill", L"Hide in fullscreen", L"Hide the pill while a fullscreen app is in front", CTL_TOGGLE, SET_TNM_HIDEFS, -1, L"", sInt(L"Behavior.HideFullscreen") != 0);
+        add(L"Taskbar pill", L"Show tooltip", L"Show speeds, today's totals and Wi-Fi details when hovering the pill", CTL_TOGGLE, SET_TNM_TOOLTIP, -1, L"", sInt(L"Behavior.ShowTooltip") != 0);
+    }
+#endif
+    add(L"Taskbar pill", L"Wi-Fi details in tooltip", L"Show SSID, band, link speed and signal on hover; the line turns amber/red when the signal is weak", CTL_TOGGLE, SET_W_WIFI_TIP, -1, L"", p.wWifiTip != 0);
+    add(L"Taskbar pill", L"Dim pill when idle", L"Fade the pill while no traffic is flowing and the pointer is away; hover or click brings it back. Drag the pill along the taskbar to move it", CTL_CHOICE, SET_AUTO_DIM, -1,
         kAutoDimNames[OptionIndex(kAutoDimOptions, 4, p.autoDimSec)]);
 #ifdef TNM_STANDALONE
     {
@@ -11738,92 +11783,129 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
         auto px = [&](int v) { swprintf(buf, 64, L"%d px", v); return std::wstring(buf); };
 
-        // Widget schema settings (Widget.*): apply live to the taskbar pill.
-        add(L"Widget", L"Pill layout", L"One line shows both figures inline; two lines stacks them", CTL_CHOICE, SET_TNM_LAYOUT, -1,
+        // Pill look and content (Widget.* schema settings).
+        add(L"Taskbar pill", L"Pill layout", L"One line shows both figures inline; two lines stacks them", CTL_CHOICE, SET_TNM_LAYOUT, -1,
             EqualsNoCase(sStr(L"Widget.Layout"), L"stacked") ? L"Two lines" : L"One line");
-        add(L"Widget", L"Show download", L"Download speed in the pill", CTL_TOGGLE, SET_TNM_SHOWDOWN, -1, L"", sInt(L"Widget.ShowDownload") != 0);
-        add(L"Widget", L"Show upload", L"Upload speed in the pill", CTL_TOGGLE, SET_TNM_SHOWUP, -1, L"", sInt(L"Widget.ShowUpload") != 0);
-        add(L"Widget", L"Speed unit", L"Bytes per second (KB/s, MB/s) or bits per second (Kbps, Mbps)", CTL_CHOICE, SET_TNM_UNIT, -1,
+        add(L"Taskbar pill", L"Show download", L"Download speed in the pill", CTL_TOGGLE, SET_TNM_SHOWDOWN, -1, L"", sInt(L"Widget.ShowDownload") != 0);
+        add(L"Taskbar pill", L"Show upload", L"Upload speed in the pill", CTL_TOGGLE, SET_TNM_SHOWUP, -1, L"", sInt(L"Widget.ShowUpload") != 0);
+        add(L"Taskbar pill", L"Show arrows", L"Download / upload arrows in front of the figures", CTL_TOGGLE, SET_TNM_ARROWS, -1, L"", sInt(L"Widget.ShowArrows") != 0);
+        add(L"Taskbar pill", L"Speed unit", L"Bytes per second (KB/s, MB/s) or bits per second (Kbps, Mbps)", CTL_CHOICE, SET_TNM_UNIT, -1,
             EqualsNoCase(sStr(L"Widget.SpeedUnit"), L"bits") ? L"Bits/s (Mbps)" : L"Bytes/s (MB/s)");
-        add(L"Widget", L"1024-based byte units", L"On: KB = 1024 bytes (KiB style). Off: 1 KB = 1000 bytes", CTL_TOGGLE, SET_TNM_BINARY, -1, L"", sInt(L"Widget.BinaryUnits") != 0);
+        add(L"Taskbar pill", L"1024-based byte units", L"On: KB = 1024 bytes (KiB style). Off: 1 KB = 1000 bytes", CTL_TOGGLE, SET_TNM_BINARY, -1, L"", sInt(L"Widget.BinaryUnits") != 0);
         {
             const int dec = ClampInt(sInt(L"Widget.Decimals"), -1, 4);
-            add(L"Widget", L"Decimal places", L"How many decimals the pill speeds show; automatic picks per unit", CTL_CHOICE, SET_TNM_DECIMALS, -1,
+            add(L"Taskbar pill", L"Decimal places", L"How many decimals the pill speeds show; automatic picks per unit", CTL_CHOICE, SET_TNM_DECIMALS, -1,
                 dec < 0 ? std::wstring(L"Automatic") : std::to_wstring(dec));
         }
-        add(L"Widget", L"Show arrows", L"Download / upload arrows in front of the figures", CTL_TOGGLE, SET_TNM_ARROWS, -1, L"", sInt(L"Widget.ShowArrows") != 0);
+        add(L"Taskbar pill", L"Font size", L"Speed text size in the pill", CTL_SLIDER, SET_TNM_FONTSIZE, -1, px(ClampInt(sInt(L"Widget.FontSize"), 8, 28)), false,
+            fracOf(sInt(L"Widget.FontSize"), 8, 28), 8, 28, 1);
         {
             const int iv = sInt(L"Widget.UpdateInterval");
             const wchar_t* ivName = iv <= 500 ? L"0.5 s" : (iv <= 1000 ? L"1 s" : (iv <= 2000 ? L"2 s" : L"5 s"));
-            add(L"Widget", L"Pill update interval", L"How often the pill refreshes its speeds", CTL_CHOICE, SET_TNM_INTERVAL, -1, ivName);
+            add(L"Taskbar pill", L"Pill update interval", L"How often the pill refreshes its speeds", CTL_CHOICE, SET_TNM_INTERVAL, -1, ivName);
         }
-        add(L"Widget", L"Font size", L"Speed text size in the pill", CTL_SLIDER, SET_TNM_FONTSIZE, -1, px(ClampInt(sInt(L"Widget.FontSize"), 8, 28)), false,
-            fracOf(sInt(L"Widget.FontSize"), 8, 28), 8, 28, 1);
-        add(L"Widget", L"Horizontal padding", L"Inner padding left and right of the pill content", CTL_SLIDER, SET_TNM_PADX, -1, px(ClampInt(sInt(L"Widget.PaddingX"), 0, 40)), false,
+        add(L"Taskbar pill", L"Horizontal padding", L"Inner padding left and right of the pill content", CTL_SLIDER, SET_TNM_PADX, -1, px(ClampInt(sInt(L"Widget.PaddingX"), 0, 40)), false,
             fracOf(sInt(L"Widget.PaddingX"), 0, 40), 0, 40, 1);
-        add(L"Widget", L"Vertical padding", L"Inner padding above and below the pill content", CTL_SLIDER, SET_TNM_PADY, -1, px(ClampInt(sInt(L"Widget.PaddingY"), 0, 24)), false,
+        add(L"Taskbar pill", L"Vertical padding", L"Inner padding above and below the pill content", CTL_SLIDER, SET_TNM_PADY, -1, px(ClampInt(sInt(L"Widget.PaddingY"), 0, 24)), false,
             fracOf(sInt(L"Widget.PaddingY"), 0, 24), 0, 24, 1);
-        add(L"Widget", L"Corner radius", L"Roundness of the pill background", CTL_SLIDER, SET_TNM_RADIUS, -1, px(ClampInt(sInt(L"Widget.CornerRadius"), 0, 30)), false,
+        add(L"Taskbar pill", L"Corner radius", L"Roundness of the pill background", CTL_SLIDER, SET_TNM_RADIUS, -1, px(ClampInt(sInt(L"Widget.CornerRadius"), 0, 30)), false,
             fracOf(sInt(L"Widget.CornerRadius"), 0, 30), 0, 30, 1);
         swprintf(buf, 64, L"%d%%", ClampInt(sInt(L"Widget.BackgroundOpacity"), 0, 100));
-        add(L"Widget", L"Pill background opacity", L"0 draws no background pill at rest (reveals softly on hover)", CTL_SLIDER, SET_TNM_OPACITY, -1, buf, false,
+        add(L"Taskbar pill", L"Pill background opacity", L"0 draws no background pill at rest (reveals softly on hover)", CTL_SLIDER, SET_TNM_OPACITY, -1, buf, false,
             fracOf(sInt(L"Widget.BackgroundOpacity"), 0, 100), 0, 100, 1);
-        add(L"Widget", L"Pill visible", L"Off hides the pill; the tray icon stays and can bring it back", CTL_TOGGLE, SET_TNM_SHOWPILL, -1, L"", !g_hiddenByUser.load());
+    }
 
-        // Appearance schema settings (Appearance.*).
-        {
-            const std::wstring th = sStr(L"Appearance.Theme");
-            add(L"Appearance", L"Pill & dashboard theme", L"Auto follows Windows; Pitch Black is the flat dark design, Coffee White the light one", CTL_CHOICE, SET_TNM_THEME, -1,
-                EqualsNoCase(th, L"dark") ? L"Pitch Black" : (EqualsNoCase(th, L"light") ? L"Coffee White" : L"Auto"));
-            const std::wstring ff = sStr(L"Appearance.FontFamily");
-            add(L"Appearance", L"Font family", L"Installed face used across the pill, tooltip and dashboard; empty uses Instrument Sans", CTL_TEXT, SET_TNM_FONTFAMILY, -1, ff,
-                false, 0.0f, 0, 0, 1, L"Instrument Sans");
-            const std::wstring tc = sStr(L"Appearance.TextColor");
-            add(L"Appearance", L"Text colour", L"#RRGGBB override for text; empty keeps the theme colour", CTL_TEXT, SET_TNM_TEXTCOLOR, -1, tc,
-                false, 0.0f, 0, 0, 1, L"Theme default, e.g. #ECEEF0");
-            const std::wstring dc = sStr(L"Appearance.DownloadColor");
-            add(L"Appearance", L"Download colour", L"#RRGGBB override for the download figure; empty keeps the theme accent", CTL_TEXT, SET_TNM_DOWNCOLOR, -1, dc,
-                false, 0.0f, 0, 0, 1, L"Theme default, e.g. #5CC8B4");
-            const std::wstring uc = sStr(L"Appearance.UploadColor");
-            add(L"Appearance", L"Upload colour", L"#RRGGBB override for the upload figure; empty keeps the theme accent", CTL_TEXT, SET_TNM_UPCOLOR, -1, uc,
-                false, 0.0f, 0, 0, 1, L"Theme default, e.g. #E5A84B");
-        }
-
-        // Placement schema settings (Placement.*).
-        add(L"Placement", L"Pill position", L"Where the pill sits relative to the notification area icons", CTL_CHOICE, SET_TNM_POS, -1,
+    // Pill placement (Placement.* schema settings).
+    {
+        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
+        auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
+        auto px = [&](int v) { swprintf(buf, 64, L"%d px", v); return std::wstring(buf); };
+        add(L"Pill placement", L"Pill position", L"Where the pill sits relative to the notification area icons", CTL_CHOICE, SET_TNM_POS, -1,
             EqualsNoCase(sStr(L"Placement.Position"), L"afterTray") ? L"After tray icons" : L"Before tray icons");
-        add(L"Placement", L"Gap from tray", L"Space between the pill and the notification area", CTL_SLIDER, SET_TNM_GAP, -1, px(ClampInt(sInt(L"Placement.Gap"), 0, 24)), false,
+        add(L"Pill placement", L"Gap from tray", L"Space between the pill and the notification area", CTL_SLIDER, SET_TNM_GAP, -1, px(ClampInt(sInt(L"Placement.Gap"), 0, 24)), false,
             fracOf(sInt(L"Placement.Gap"), 0, 24), 0, 24, 2);
-        add(L"Placement", L"Horizontal offset", L"Fine nudge left or right; positive moves right", CTL_SLIDER, SET_TNM_OFFX, -1, px(ClampInt(sInt(L"Placement.OffsetX"), -200, 200)), false,
+        add(L"Pill placement", L"Horizontal offset", L"Fine nudge left or right; positive moves right", CTL_SLIDER, SET_TNM_OFFX, -1, px(ClampInt(sInt(L"Placement.OffsetX"), -200, 200)), false,
             fracOf(sInt(L"Placement.OffsetX"), -200, 200), -200, 200, 5);
-        add(L"Placement", L"Vertical offset", L"Fine nudge up or down; positive moves down", CTL_SLIDER, SET_TNM_OFFY, -1, px(ClampInt(sInt(L"Placement.OffsetY"), -200, 200)), false,
+        add(L"Pill placement", L"Vertical offset", L"Fine nudge up or down; positive moves down", CTL_SLIDER, SET_TNM_OFFY, -1, px(ClampInt(sInt(L"Placement.OffsetY"), -200, 200)), false,
             fracOf(sInt(L"Placement.OffsetY"), -200, 200), -200, 200, 5);
     }
 #endif
 
-    // Dashboard
-    add(L"Dashboard", L"Pin on top", L"Keep the dashboard above other windows; also stops it closing when it loses focus", CTL_TOGGLE, SET_PIN, -1, L"", g_pinned.load());
+    // Tracking: which traffic is recorded and how often it refreshes.
+#ifdef TNM_STANDALONE
     {
-        const ThemeMode tm = schemaSet.theme;
-        add(L"Dashboard", L"Theme", L"Pitch Black (flat dark design), Coffee White (light) or Follow Windows", CTL_CHOICE, SET_THEME, -1,
-            tm == ThemeMode::Dark ? L"Pitch Black" : (tm == ThemeMode::Light ? L"White" : L"Auto"));
+        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
+        auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
+        const std::wstring am = sStr(L"Network.AdapterMode");
+        add(L"Tracking", L"Adapter mode", L"Auto picks the active adapter, All sums every physical adapter, Specific meters the named adapter", CTL_CHOICE, SET_TNM_ADAPTERMODE, -1,
+            EqualsNoCase(am, L"all") ? L"All adapters" : (EqualsNoCase(am, L"specific") ? L"Specific adapter" : L"Auto"));
+        const std::wstring an = sStr(L"Network.AdapterName");
+        add(L"Tracking", L"Adapter name", L"Name as shown in Network connections (e.g. Wi-Fi, Ethernet); used with Specific adapter", CTL_TEXT, SET_TNM_ADAPTERNAME, -1, an,
+            false, 0.0f, 0, 0, 1, L"e.g. Wi-Fi");
+        add(L"Tracking", L"Exclude virtual adapters", L"Skip VPN, loopback, Hyper-V and other virtual adapters", CTL_TOGGLE, SET_TNM_EXCLVIRTUAL, -1, L"", sInt(L"Network.ExcludeVirtual") != 0);
     }
-    add(L"Dashboard", L"Start on", L"Tab shown when the dashboard opens", CTL_CHOICE, SET_START_TAB, -1, kStartTabNames[ClampInt(p.startTab, 0, 5)]);
-    swprintf(buf, 64, L"%d%%", p.popupOpacity);
-    add(L"Dashboard", L"Window opacity", L"Transparency of the dashboard window", CTL_SLIDER, SET_OPACITY, -1, buf, false, fracOf(p.popupOpacity, 60, 100), 60, 100, 5);
-    add(L"Dashboard", L"Global hotkeys", L"Ctrl+Alt+N dashboard \u00B7 Ctrl+Alt+P pause \u00B7 Ctrl+Alt+S speed test (skipped if another app owns the shortcut)",
-        CTL_TOGGLE, SET_HOTKEYS, -1, L"", p.hotkeys != 0);
-
-    // Updates
-    add(L"Updates", L"Update every", L"How often live speeds and usage refresh; Windhawk setting keeps the mod setting", CTL_CHOICE, SET_UPDATE_INTERVAL, -1,
+#endif
+    add(L"Tracking", L"Update every", L"How often live speeds and usage refresh; Windhawk setting keeps the mod setting", CTL_CHOICE, SET_UPDATE_INTERVAL, -1,
         kUpdateIntervalNames[OptionIndex(kUpdateIntervalOptions, 5, p.updateIntervalMs)]);
-    add(L"Updates", L"Hide speeds below", L"Rates under this threshold are shown as zero to stop flicker", CTL_CHOICE, SET_MIN_SHOW, -1,
+    add(L"Tracking", L"Hide speeds below", L"Rates under this threshold are shown as zero to stop flicker", CTL_CHOICE, SET_MIN_SHOW, -1,
         kMinShowNames[OptionIndex(kMinShowOptions, 5, p.minShowBps)]);
+    add(L"Tracking", L"Pause on metered", L"Stop recording while Windows reports this internet connection as metered (mobile data, capped hotspot)", CTL_TOGGLE, SET_PAUSE_METERED, -1, L"", p.pauseOnMetered != 0);
+    add(L"Tracking", L"Pause on battery", L"Stop recording while the PC runs on battery power", CTL_TOGGLE, SET_PAUSE_BATTERY, -1, L"", p.pauseOnBattery != 0);
+
+    // Speed test
+    add(L"Speed test", L"Parallel connections", L"Transfers the speed test runs at once; more is more accurate on fast links", CTL_CHOICE, SET_SPEED_CONNS, -1,
+        kSpeedConnNames[OptionIndex(kSpeedConnOptions, 4, p.speedConnections)]);
+
+    // Data limits
+    add(L"Data limits", L"Desktop alerts", L"Show a Windows notification when a limit is reached while the dashboard is closed", CTL_TOGGLE, SET_CAP_DESKTOP_NOTIFY, -1, L"", p.capDesktopNotify != 0);
+    add(L"Data limits", L"Big-transfer alert", L"Message when total traffic in one minute reaches this size; names the app that used the most",
+        CTL_CHOICE, SET_SPIKE_TOAST, -1, kSpikeToastNames[SpikeToastOptionIndex(p.spikeToastMB)]);
     {
-        int imported = g_historyImportedDays.load();
-        std::wstring impValue = imported > 0 ? std::to_wstring(imported) + L" days imported" : L"Import";
-        add(L"Updates", L"Import Windows history", L"Adds past days from Settings > Network > Data usage (Windows keeps about 60 days)", CTL_BUTTON, SET_BACKFILL, -1, impValue);
+        // Monthly cap moved in-app: quick slider plus a typed custom value (any size, e.g. 750 GB).
+        const int effCap = EffectiveMonthlyCapGB(schemaSet, p);
+        swprintf(buf, 64, L"%d GB", effCap);
+        add(L"Data limits", L"Monthly cap", L"Warn when this month's usage reaches the cap; 0 = off. Shows the Monthly tab cap card and the cap alert",
+            CTL_SLIDER, SET_MONTHLY_CAP, -1, effCap > 0 ? std::wstring(buf) : std::wstring(L"Off"), false, fracOf(std::min(effCap, 200), 0, 200), 0, 200, 1);
+        add(L"Data limits", L"Custom monthly cap", L"Type any exact monthly limit in GB (over 200 works too); 0 turns the cap off",
+            CTL_TEXT, SET_MONTHLY_CAP_TEXT, -1, effCap > 0 ? std::to_wstring(effCap) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
     }
+#ifdef TNM_STANDALONE
+    {
+        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
+        swprintf(buf, 64, L"%d%%", ClampInt(sInt(L"History.CapWarnPercent"), 1, 100));
+        add(L"Data limits", L"Early warning at", L"Share of the monthly cap that triggers the early warning", CTL_SLIDER, SET_TNM_CAPWARN, -1, buf, false,
+            fracOf(sInt(L"History.CapWarnPercent"), 50, 100), 50, 100, 1);
+    }
+#endif
+    add(L"Data limits", L"Billing cycle starts on", L"Day of the month the monthly cap forecast counts from (Day 1 = calendar month)", CTL_CHOICE, SET_BILLING_DAY, -1,
+        kBillingDayNames[OptionIndex(kBillingDayOptions, 4, p.billingDay)]);
+    swprintf(buf, 64, L"Re-enable (%d)", blockedCount);
+    add(L"Data limits", L"Blocked adapters", L"Adapters disabled by a data limit; re-enabling needs the same rights as cutting", CTL_BUTTON, SET_RESTORE_NET, -1,
+        blockedCount > 0 ? std::wstring(buf) : L"None blocked", false, 0.0f, 0, 0, 1, L"", blockedCount == 0);
+    add(L"Data limits", L"Add data limit", L"Warn or cut the connection when usage crosses a limit", CTL_BUTTON, SET_ADD_RULE, -1, L"Add limit", false, 0.0f, 0, 0, 1, L"", (int)p.capRules.size() >= kMaxCapRules);
+    for (int i = 0; i < (int)p.capRules.size(); i++) {
+        const CapRule& r = p.capRules[i];
+        std::wstring sec = L"Limit " + std::to_wstring(i + 1);
+        const int limHi = std::max(200, r.limitGB);
+        swprintf(buf, 64, L"%d GB", r.limitGB);
+        add(sec, L"Limit", L"0 disables this limit" + usageText(r), CTL_SLIDER, SET_RULE_LIMIT, i, buf, false, fracOf(r.limitGB, 0, limHi), 0, limHi, 1);
+        add(sec, L"Custom limit", L"Type an exact limit in GB (0 disables this limit); values above 200 GB work here",
+            CTL_TEXT, SET_RULE_LIMIT_TEXT, i, r.limitGB > 0 ? std::to_wstring(r.limitGB) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
+        add(sec, L"Period", L"Daily = since midnight, Weekly = last 7 days, Monthly = this month", CTL_CHOICE, SET_RULE_PERIOD, i, kRulePeriodNames[ClampInt(r.period, 0, 2)]);
+        swprintf(buf, 64, L"%d%%", r.warnPct);
+        add(sec, L"Warn at", L"Share of the limit that triggers an early warning", CTL_SLIDER, SET_RULE_WARN, i, buf, false, fracOf(r.warnPct, 50, 99), 50, 99, 1);
+        add(sec, L"Applies to", L"Specific adapter = only while that adapter is the one being metered", CTL_CHOICE, SET_RULE_SCOPE, i, kRuleScopeNames[ClampInt(r.scope, 0, 1)]);
+        if (r.scope == kCapScopeAdapter)
+            add(sec, L"Adapter name", L"Name as shown in Network connections (e.g. Wi-Fi, Ethernet)", CTL_TEXT, SET_RULE_ADAPTER, i, r.adapter, false, 0.0f, 0, 0, 1, L"e.g. Wi-Fi");
+        add(sec, L"When reached", L"Cut internet disconnects Wi-Fi directly, or disables the adapter (needs administrator rights; re-enable it here or in Windows)", CTL_CHOICE, SET_RULE_ACTION, i, kRuleActionNames[ClampInt(r.action, 0, 2)]);
+        add(sec, L"Remove this limit", L"Delete this limit rule", CTL_BUTTON, SET_RULE_REMOVE, i, L"Remove");
+    }
+
+    // Notifications
+    add(L"Notifications", L"Update ready alert", L"Windows notification when a new version has been downloaded and is ready to install", CTL_TOGGLE, SET_NOTIFY_UPDATES, -1, L"", p.notifyUpdates != 0);
+    add(L"Notifications", L"Quiet hours", L"Silence Windows notifications (cap alerts, updates) during the quiet window", CTL_TOGGLE, SET_QUIET_ENABLED, -1, L"", p.quietEnabled != 0);
+    add(L"Notifications", L"Quiet from", L"Start of the quiet window", CTL_CHOICE, SET_QUIET_FROM, -1, FormatMinutesHm(p.quietStart));
+    add(L"Notifications", L"Quiet to", L"End of the quiet window", CTL_CHOICE, SET_QUIET_TO, -1, FormatMinutesHm(p.quietEnd));
 
     // App updates (in-app updater; schema key Updates.AutoUpdate)
     {
@@ -11849,58 +11931,15 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
 #endif
     }
 
-    // Speed test
-    add(L"Speed test", L"Parallel connections", L"Transfers the speed test runs at once; more is more accurate on fast links", CTL_CHOICE, SET_SPEED_CONNS, -1,
-        kSpeedConnNames[OptionIndex(kSpeedConnOptions, 4, p.speedConnections)]);
-
-    // Data limits
-    add(L"Data limits", L"Desktop alerts", L"Show a Windows notification when a limit is reached while the dashboard is closed", CTL_TOGGLE, SET_CAP_DESKTOP_NOTIFY, -1, L"", p.capDesktopNotify != 0);
-    add(L"Data limits", L"Big-transfer alert", L"Message when total traffic in one minute reaches this size; names the app that used the most",
-        CTL_CHOICE, SET_SPIKE_TOAST, -1, kSpikeToastNames[SpikeToastOptionIndex(p.spikeToastMB)]);
-    {
-        // Monthly cap moved in-app: quick slider plus a typed custom value (any size, e.g. 750 GB).
-        const int effCap = EffectiveMonthlyCapGB(schemaSet, p);
-        swprintf(buf, 64, L"%d GB", effCap);
-        add(L"Data limits", L"Monthly cap", L"Warn when this month's usage reaches the cap; 0 = off. Shows the Monthly tab cap card and the cap alert",
-            CTL_SLIDER, SET_MONTHLY_CAP, -1, effCap > 0 ? std::wstring(buf) : std::wstring(L"Off"), false, fracOf(std::min(effCap, 200), 0, 200), 0, 200, 1);
-        add(L"Data limits", L"Custom monthly cap", L"Type any exact monthly limit in GB (over 200 works too); 0 turns the cap off",
-            CTL_TEXT, SET_MONTHLY_CAP_TEXT, -1, effCap > 0 ? std::to_wstring(effCap) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
-    }
-    add(L"Data limits", L"Billing cycle starts on", L"Day of the month the monthly cap forecast counts from (Day 1 = calendar month)", CTL_CHOICE, SET_BILLING_DAY, -1,
-        kBillingDayNames[OptionIndex(kBillingDayOptions, 4, p.billingDay)]);
-    add(L"Data limits", L"Add data limit", L"Warn or cut the connection when usage crosses a limit", CTL_BUTTON, SET_ADD_RULE, -1, L"Add limit", false, 0.0f, 0, 0, 1, L"", (int)p.capRules.size() >= kMaxCapRules);
-    for (int i = 0; i < (int)p.capRules.size(); i++) {
-        const CapRule& r = p.capRules[i];
-        std::wstring sec = L"Limit " + std::to_wstring(i + 1);
-        const int limHi = std::max(200, r.limitGB);
-        swprintf(buf, 64, L"%d GB", r.limitGB);
-        add(sec, L"Limit", L"0 disables this limit" + usageText(r), CTL_SLIDER, SET_RULE_LIMIT, i, buf, false, fracOf(r.limitGB, 0, limHi), 0, limHi, 1);
-        add(sec, L"Custom limit", L"Type an exact limit in GB (0 disables this limit); values above 200 GB work here",
-            CTL_TEXT, SET_RULE_LIMIT_TEXT, i, r.limitGB > 0 ? std::to_wstring(r.limitGB) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
-        add(sec, L"Period", L"Daily = since midnight, Weekly = last 7 days, Monthly = this month", CTL_CHOICE, SET_RULE_PERIOD, i, kRulePeriodNames[ClampInt(r.period, 0, 2)]);
-        swprintf(buf, 64, L"%d%%", r.warnPct);
-        add(sec, L"Warn at", L"Share of the limit that triggers an early warning", CTL_SLIDER, SET_RULE_WARN, i, buf, false, fracOf(r.warnPct, 50, 99), 50, 99, 1);
-        add(sec, L"Applies to", L"Specific adapter = only while that adapter is the one being metered", CTL_CHOICE, SET_RULE_SCOPE, i, kRuleScopeNames[ClampInt(r.scope, 0, 1)]);
-        if (r.scope == kCapScopeAdapter)
-            add(sec, L"Adapter name", L"Name as shown in Network connections (e.g. Wi-Fi, Ethernet)", CTL_TEXT, SET_RULE_ADAPTER, i, r.adapter, false, 0.0f, 0, 0, 1, L"e.g. Wi-Fi");
-        add(sec, L"When reached", L"Cut internet disconnects Wi-Fi directly, or disables the adapter (needs administrator rights; re-enable it here or in Windows)", CTL_CHOICE, SET_RULE_ACTION, i, kRuleActionNames[ClampInt(r.action, 0, 2)]);
-        add(sec, L"Remove this limit", L"Delete this limit rule", CTL_BUTTON, SET_RULE_REMOVE, i, L"Remove");
-    }
-
-    // Metered & battery (v1.3.0)
-    add(L"Metered & battery", L"Pause on metered", L"Stop recording while Windows reports this internet connection as metered (mobile data, capped hotspot)", CTL_TOGGLE, SET_PAUSE_METERED, -1, L"", p.pauseOnMetered != 0);
-    add(L"Metered & battery", L"Pause on battery", L"Stop recording while the PC runs on battery power", CTL_TOGGLE, SET_PAUSE_BATTERY, -1, L"", p.pauseOnBattery != 0);
-
-    // Notifications (v1.3.0)
-    add(L"Notifications", L"Update ready alert", L"Windows notification when a new version has been downloaded and is ready to install", CTL_TOGGLE, SET_NOTIFY_UPDATES, -1, L"", p.notifyUpdates != 0);
-    add(L"Notifications", L"Quiet hours", L"Silence Windows notifications (cap alerts, updates) during the quiet window", CTL_TOGGLE, SET_QUIET_ENABLED, -1, L"", p.quietEnabled != 0);
-    add(L"Notifications", L"Quiet from", L"Start of the quiet window", CTL_CHOICE, SET_QUIET_FROM, -1, FormatMinutesHm(p.quietStart));
-    add(L"Notifications", L"Quiet to", L"End of the quiet window", CTL_CHOICE, SET_QUIET_TO, -1, FormatMinutesHm(p.quietEnd));
-
-    // History & backup (v1.3.0): rolling .bak recovery, portable backup folders and Windhawk exchange.
+    // History & backup: rolling .bak recovery, portable backup folders and Windhawk exchange.
     add(L"History & backup", L"Back up data", L"Save history.dat and app_history.dat to a timestamped folder in Downloads", CTL_BUTTON, SET_DATA_BACKUP, -1, L"Back up now");
     add(L"History & backup", L"Restore automatic backup", L"Put the last saved .bak copies back in place (history.dat.bak, app_history.dat.bak)", CTL_BUTTON, SET_DATA_RESTORE, -1,
         L"Restore", false, 0.0f, 0, 0, 1, L"", !HasAnyDataBackup());
+    {
+        int imported = g_historyImportedDays.load();
+        std::wstring impValue = imported > 0 ? std::to_wstring(imported) + L" days imported" : L"Import";
+        add(L"History & backup", L"Import Windows history", L"Adds past days from Settings > Network > Data usage (Windows keeps about 60 days)", CTL_BUTTON, SET_BACKFILL, -1, impValue);
+    }
 #ifdef TNM_STANDALONE
     add(L"History & backup", L"Import history or backup", L"Copy history.dat and app_history.dat from a backup folder or the Windhawk mod's data folder (existing app history is replaced)", CTL_BUTTON, SET_TNM_IMPORT, -1, L"Import\u2026");
     add(L"History & backup", L"Send history to Windhawk mod", L"Stage this app's history for the Windhawk mod; afterwards open the mod's Settings \u203A History & backup and choose Import from tray app", CTL_BUTTON, SET_SEND_TO_MOD, -1, L"Send");
@@ -11908,60 +11947,21 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
     add(L"History & backup", L"Import from tray app", L"Copy history.dat and app_history.dat staged by the standalone TrayNetworkMeter app (Settings \u203A History & backup \u203A Send history to Windhawk mod)", CTL_BUTTON, SET_IMPORT_FROM_APP, -1, L"Import");
 #endif
 
-    // Diagnostics (v1.3.0)
+    // Diagnostics
     add(L"Diagnostics", L"Diagnostics log", L"Append tracking events and errors to diagnostics.log in the data folder (rotates at 512 KB)", CTL_TOGGLE, SET_DIAG_LOG, -1, L"", p.diagLog != 0);
     add(L"Diagnostics", L"Copy diagnostics", L"Copy version, tracking state, data file status and recent log lines to the clipboard", CTL_BUTTON, SET_COPY_DIAG, -1, L"Copy");
 
 #ifdef TNM_STANDALONE
-    {
-        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
-        auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
-        (void)sStr;
-
-        // History schema settings (History.*). The monthly cap shown is the one in force.
-        {
-            const int effCap = EffectiveMonthlyCapGB(schemaSet, p);
-            swprintf(buf, 64, L"%d GB", effCap);
-            add(L"History", L"Monthly cap (config)", L"Same monthly cap as Data limits > Monthly cap, stored in the app config", CTL_SLIDER, SET_TNM_CAPGB, -1,
-                effCap > 0 ? std::wstring(buf) : std::wstring(L"Off"), false, fracOf(std::min(effCap, 200), 0, 200), 0, 200, 1);
-        }
-        swprintf(buf, 64, L"%d%%", ClampInt(sInt(L"History.CapWarnPercent"), 1, 100));
-        add(L"History", L"Early warning at", L"Share of the monthly cap that triggers the early warning", CTL_SLIDER, SET_TNM_CAPWARN, -1, buf, false,
-            fracOf(sInt(L"History.CapWarnPercent"), 50, 100), 50, 100, 1);
-
-        // Behavior schema settings (Behavior.*).
-        add(L"Behavior", L"Hide in fullscreen", L"Hide the pill while a fullscreen app is in front", CTL_TOGGLE, SET_TNM_HIDEFS, -1, L"", sInt(L"Behavior.HideFullscreen") != 0);
-        add(L"Behavior", L"Show tooltip", L"Show speeds, today's totals and Wi-Fi details when hovering the pill", CTL_TOGGLE, SET_TNM_TOOLTIP, -1, L"", sInt(L"Behavior.ShowTooltip") != 0);
-        add(L"Behavior", L"Show pill at launch", L"Off starts with only the tray icon; turn the pill back on any time", CTL_TOGGLE, SET_TNM_STARTENABLED, -1, L"", sInt(L"Behavior.StartEnabled") != 0);
-
-        // Startup & data.
-        add(L"Startup & data", L"Start with Windows", L"Launch TrayNetworkMeter when you sign in (current user, no administrator rights needed)", CTL_TOGGLE, SET_TNM_AUTOSTART, -1, L"", TNM_AutostartEnabled());
-    }
-#endif
-
-    // Network
-    swprintf(buf, 64, L"Re-enable (%d)", blockedCount);
-    add(L"Network", L"Blocked adapters", L"Adapters disabled by a data limit; re-enabling needs the same rights as cutting", CTL_BUTTON, SET_RESTORE_NET, -1,
-        blockedCount > 0 ? std::wstring(buf) : L"None blocked", false, 0.0f, 0, 0, 1, L"", blockedCount == 0);
-#ifdef TNM_STANDALONE
-    {
-        auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
-        auto sStr = [](PCWSTR k) { return TNM_GetStringSettingValue(k); };
-        (void)sInt;
-        const std::wstring am = sStr(L"Network.AdapterMode");
-        add(L"Network", L"Adapter mode", L"Auto picks the active adapter, All sums every physical adapter, Specific meters the named adapter", CTL_CHOICE, SET_TNM_ADAPTERMODE, -1,
-            EqualsNoCase(am, L"all") ? L"All adapters" : (EqualsNoCase(am, L"specific") ? L"Specific adapter" : L"Auto"));
-        const std::wstring an = sStr(L"Network.AdapterName");
-        add(L"Network", L"Adapter name", L"Name as shown in Network connections (e.g. Wi-Fi, Ethernet); used with Specific adapter", CTL_TEXT, SET_TNM_ADAPTERNAME, -1, an,
-            false, 0.0f, 0, 0, 1, L"e.g. Wi-Fi");
-        add(L"Network", L"Exclude virtual adapters", L"Skip VPN, loopback, Hyper-V and other virtual adapters", CTL_TOGGLE, SET_TNM_EXCLVIRTUAL, -1, L"", sInt(L"Network.ExcludeVirtual") != 0);
-    }
-#endif
-
-#ifndef TNM_STANDALONE
+    // Startup
+    add(L"Startup", L"Start with Windows", L"Launch TrayNetworkMeter when you sign in (current user, no administrator rights needed)", CTL_TOGGLE, SET_TNM_AUTOSTART, -1, L"", TNM_AutostartEnabled());
+#else
     // Windhawk
     add(L"Windhawk", L"Windhawk mod settings", L"Full mod settings: theme, tracker, layouts, widget and the monthly cap", CTL_BUTTON, SET_OPEN_WINDHAWK, -1, L"Open");
 #endif
+
+    // About
+    add(L"About", L"Author", L"Tray Network Meter is designed and built by Sid", CTL_BUTTON, SET_ABOUT_AUTHOR, -1, L"GitHub profile");
+    add(L"About", L"GitHub", L"Source code, releases and release notes at github.com/Sid954/tray-network-meter", CTL_BUTTON, SET_ABOUT_GITHUB, -1, L"Open GitHub");
 
     if (search.empty()) return all;
     std::wstring needle = ToLower(Trim(search));
@@ -12671,6 +12671,12 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
             }
             return;
         }
+        case SET_ABOUT_AUTHOR:
+            ShellExecuteW(nullptr, L"open", L"https://github.com/Sid954", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        case SET_ABOUT_GITHUB:
+            ShellExecuteW(nullptr, L"open", L"https://github.com/Sid954/tray-network-meter", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
         case SET_UPDATE_NOTES: {
             const std::wstring notes = UpdateNotesText();
             if (!notes.empty() && CopyTextToClipboard(hwnd, notes)) TriggerToast(hwnd, L"Release notes copied");
@@ -15136,13 +15142,42 @@ static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             }
             return 0;
         }
-        case APP_WM_SPEED:
+        case APP_WM_SPEED: {
             // A speed test started, changed phase or finished on its worker thread.
             if (g_popupVisible) {
                 StartPopupAnim(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            // One toast per finished job (single test, Test all or Ping all), shown on the UI
+            // thread once the worker has published the final state.
+            static int speedToastSeq = 0;
+            const int seq = g_speedFinishSeq.load();
+            if (seq != speedToastSeq) {
+                speedToastSeq = seq;
+                const int kind = g_speedJobKind.load();
+                std::wstring note;
+                {
+                    std::lock_guard<std::mutex> lock(g_speedMx);
+                    note = g_speedNote;
+                }
+                const bool canceled = note == L"Speed test canceled";
+                const bool failed = canceled || note.find(L"did not respond") != std::wstring::npos ||
+                                    note.find(L"failed") != std::wstring::npos ||
+                                    note.find(L"rate limited") != std::wstring::npos;
+                std::wstring msg;
+                if (kind == SPEED_JOB_SINGLE)
+                    msg = canceled ? L"Speed test canceled" : (note.empty() ? L"Speed test complete" : L"Speed test finished \u00B7 " + note);
+                else if (kind == SPEED_JOB_ALL)
+                    msg = canceled ? L"Speed test canceled" : (note.empty() ? L"All speed tests finished" : L"All speed tests finished \u00B7 " + note);
+                else if (kind == SPEED_JOB_LATENCY)
+                    msg = canceled ? L"Ping canceled" : (note.empty() ? L"Ping all finished" : L"Ping all finished \u00B7 " + note);
+                if (!msg.empty() && g_popupVisible) {
+                    TriggerToast(hwnd, msg, !failed, failed ? 3.4f : 3.0f);
+                    InvalidateRect(hwnd, nullptr, FALSE);
+                }
+            }
             return 0;
+        }
         case APP_WM_CAPALERT: {
             int level = g_capAlertEvent.exchange(0);
             if (level > 0 && g_popupVisible) ShowCapAlertToast(hwnd, level, GetSettings());
@@ -16454,7 +16489,7 @@ static bool UpdateSha256File(const std::wstring& path, std::string& hexOut, std:
         if (openAlg(&alg, L"SHA256", nullptr, 0) < 0 || !alg) { alg = nullptr; err = L"SHA-256 is unavailable"; break; }
         ULONG objLen = 0, hashLen = 0, got = 0;
         if (getProp(alg, L"ObjectLength", (unsigned char*)&objLen, sizeof(objLen), &got, 0) < 0 || objLen == 0 || objLen > 8192 ||
-            getProp(alg, L"HashLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
+            getProp(alg, L"HashDigestLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
             err = L"SHA-256 is unavailable";
             break;
         }

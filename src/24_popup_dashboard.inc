@@ -669,8 +669,12 @@ static PopupLayout BuildPopupLayoutFor(REAL W, REAL H, REAL s, int tabOverride =
         const REAL shareW = 92.0f * s * tz;
         if (g_speedSubView == 1) {
             L.speedPingBtn = RectF(m, y, pingW, ctlH);
-            if (g_speedRunning.load()) L.speedRunBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, runW, ctlH);
-            L.speedShareBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, shareW, ctlH);
+            REAL sx = L.speedPingBtn.GetRight() + ctlGap;
+            if (g_speedRunning.load()) {
+                L.speedRunBtn = RectF(sx, y, runW, ctlH);
+                sx = L.speedRunBtn.GetRight() + ctlGap;
+            }
+            L.speedShareBtn = RectF(sx, y, shareW, ctlH);
         } else if (g_speedSubView == 2) {
             // History: Run test starts a measurement of the selected tester; Clear history wipes the log.
             L.speedRunBtn = RectF(m, y, runW, ctlH);

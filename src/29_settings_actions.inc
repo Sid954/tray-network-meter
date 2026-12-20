@@ -322,6 +322,12 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
             }
             return;
         }
+        case SET_ABOUT_AUTHOR:
+            ShellExecuteW(nullptr, L"open", L"https://github.com/Sid954", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
+        case SET_ABOUT_GITHUB:
+            ShellExecuteW(nullptr, L"open", L"https://github.com/Sid954/tray-network-meter", nullptr, nullptr, SW_SHOWNORMAL);
+            return;
         case SET_UPDATE_NOTES: {
             const std::wstring notes = UpdateNotesText();
             if (!notes.empty() && CopyTextToClipboard(hwnd, notes)) TriggerToast(hwnd, L"Release notes copied");

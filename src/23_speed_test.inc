@@ -137,6 +137,8 @@ static std::vector<SpeedResult> g_speedHistory;
 static_assert(kSpeedHistoryMax > 0, "speed history keeps at least one result");
 static std::atomic<int> g_speedPhase{SPEED_IDLE};
 static std::atomic<bool> g_speedRunning{false};
+static std::atomic<int> g_speedJobKind{-1};    // kind of the current/last job (SPEED_JOB_*)
+static std::atomic<int> g_speedFinishSeq{0};   // bumped when a job finishes, so the UI can toast once
 static std::atomic<bool> g_speedCancel{false};
 static std::atomic<uint64_t> g_speedPhaseStart{0};
 static std::atomic<uint64_t> g_speedPhaseBytes{0};
@@ -1010,6 +1012,7 @@ static void SpeedJobFinish(const std::wstring& note, int rateSrc = -1) {
     g_speedSweep.store(false);
     g_regionSweep.store(false);
     g_speedRunning.store(false);
+    g_speedFinishSeq.fetch_add(1);
     SpeedPostChanged();
 }
 
@@ -1382,6 +1385,7 @@ static bool StartSpeedJob(int kind, int srcIdx, bool forceAll = false) {
     // stored tester result, latency result and saved headline is dropped before the first tester runs.
     if (kind == SPEED_JOB_ALL && forceAll) SpeedClearAllResults();
     WidgetClearTestResultFlash();  // a new job replaces any result flash still on screen
+    g_speedJobKind.store(kind);
     g_speedCancel.store(false);
     {
         std::lock_guard<std::mutex> lock(g_speedMx);
