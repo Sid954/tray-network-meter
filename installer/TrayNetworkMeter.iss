@@ -13,7 +13,7 @@
 ; ===========================================================================
 
 #ifndef MyVersion
-  #define MyVersion "1.1.0"
+  #define MyVersion "1.2.0"
 #endif
 #ifndef MyExe
   #define MyExe "..\dist\TrayNetworkMeter.exe"
@@ -81,6 +81,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+; In-app updater: Setup is started with /RELAUNCH=1, so a silent update starts the new version.
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait; Check: RelaunchAfterSilentUpdate
 
 [Code]
 const
@@ -138,6 +140,12 @@ begin
     if AppRunning() then
       Result := 'Tray Network Meter is still running. Right-click its taskbar widget, choose Exit, and run Setup again.';
   end;
+end;
+
+// True only for a silent install started by the in-app updater (/RELAUNCH=1).
+function RelaunchAfterSilentUpdate(): Boolean;
+begin
+  Result := WizardSilent() and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
 function InitializeUninstall(): Boolean;

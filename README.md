@@ -39,6 +39,7 @@
 - **Data caps** — monthly limits with warning toasts and an optional "cut internet" action.
 - **Themes** — Pitch Black (dark) and Coffee White (light), per-monitor DPI aware, crisp on any display.
 - **CSV export** of your history.
+- **Built-in updates** — checks GitHub for a new release and updates the app automatically (can be turned off).
 
 ---
 
@@ -82,14 +83,14 @@ Download from the [Releases](../../releases/latest) page. The builds are not cod
 
 ### Installer (recommended)
 
-1. Download **`TrayNetworkMeter-Setup-1.1.0.exe`** and run it.
+1. Download **`TrayNetworkMeter-Setup-1.2.0.exe`** and run it.
 2. Choose *Start with Windows* and *Desktop shortcut* if you want them (both on by default) and click **Install**.
 
 No administrator rights needed. Uninstall from **Settings > Apps**.
 
 ### Portable
 
-Download **`TrayNetworkMeter-1.1.0-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
+Download **`TrayNetworkMeter-1.2.0-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
 
 ### Windhawk mod
 
@@ -112,11 +113,20 @@ Download **`TrayNetworkMeter-1.1.0-Portable.exe`**, put it in any folder you can
 - The **Apps** tab uses Windows' network ETW provider. If your account doesn't have access, the tab offers a one-click **Grant Access** button (asks for administrator approval once, then sign out and back in).
 - Data cap alerts appear as Windows toast notifications.
 
+### Updates
+
+The app checks GitHub for a new release about once a day and updates itself:
+
+- **Installer / portable** — downloads the new build and restarts on the new version (done when the app is idle; your data is kept).
+- **Windhawk mod** — downloads the new `tray-network-meter.wh.cpp` and shows a notification with where it was saved; paste it into Windhawk and recompile.
+
+**Settings > App updates** has **Check for updates** and an **Automatic updates** switch (turn it off to only check manually). For the Windhawk mod, change *Automatic updates* in Windhawk's mod settings.
+
 ---
 
 ## Data & privacy
 
-- No telemetry, no accounts, no cloud. Nothing leaves your PC except the speed-test traffic to the public test servers listed in the Speed tab.
+- No telemetry, no accounts, no cloud. Nothing leaves your PC except the speed-test traffic to the public test servers listed in the Speed tab and update checks/downloads from GitHub (automatic updates can be turned off).
 - Settings and history live in `%LOCALAPPDATA%\TrayNetworkMeter\` (or `.\data` for the portable build).
 - Uninstalling keeps your data. Delete that folder yourself to remove it.
 - The Windhawk mod stores its files in Windhawk's own mod storage.
@@ -130,8 +140,8 @@ Requires Windows 10/11 x64, PowerShell 5.1+, [Windhawk](https://windhawk.net/) (
 ```powershell
 .\build.ps1                    # src\*.inc -> tray-network-meter.wh.cpp (Windhawk mod source)
 .\build_standalone.ps1         # -> dist\TrayNetworkMeter.exe
-.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.1.0-Portable.exe
-.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.1.0.exe
+.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.2.0-Portable.exe
+.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.2.0.exe
 .\release.ps1 -Publish         # build all three and publish a GitHub release (needs gh auth login)
 ```
 

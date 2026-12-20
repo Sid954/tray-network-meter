@@ -13,6 +13,7 @@ static const wchar_t* kToolExitEventName = L"Local\\windhawk-tool-mod-exit_" WH_
 static HANDLE g_toolExitEvent = nullptr;
 #endif
 void WhTool_ModUninit();
+static void UpdaterThread();  // 38_updater.inc
 
 BOOL WhTool_ModInit() {
     Wh_Log(L"Tray Network Meter starting");
@@ -51,9 +52,11 @@ BOOL WhTool_ModInit() {
 
     g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_stopEvent || !g_wakeEvent) {
+    g_updaterWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_stopEvent || !g_wakeEvent || !g_updaterWakeEvent) {
         if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
         if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
+        if (g_updaterWakeEvent) { CloseHandle(g_updaterWakeEvent); g_updaterWakeEvent = nullptr; }
         return FALSE;
     }
 
@@ -71,7 +74,14 @@ BOOL WhTool_ModInit() {
         g_uiThreadId.store(0);
         CloseHandle(g_stopEvent); g_stopEvent = nullptr;
         CloseHandle(g_wakeEvent); g_wakeEvent = nullptr;
+        CloseHandle(g_updaterWakeEvent); g_updaterWakeEvent = nullptr;
         return FALSE;
+    }
+    // The updater is optional: if its thread cannot start the app still runs normally.
+    try {
+        g_updaterThread = new std::thread(UpdaterThread);
+    } catch (...) {
+        g_updaterThread = nullptr;
     }
 
 #ifndef TNM_STANDALONE
@@ -101,6 +111,20 @@ void WhTool_ModUninit() {
         delete g_workerThread;
         g_workerThread = nullptr;
     }
+    bool updaterStopped = true;
+    if (g_updaterThread) {
+        // A download in flight is bounded by the WinHTTP timeouts; wait a second for a clean exit
+        // and otherwise leave the thread to the process teardown (which happens right after this).
+        for (int i = 0; i < 20 && g_updaterRunning.load(); i++) Sleep(50);
+        updaterStopped = !g_updaterRunning.load();
+        if (updaterStopped) {
+            if (g_updaterThread->joinable()) g_updaterThread->join();
+        } else {
+            g_updaterThread->detach();
+        }
+        delete g_updaterThread;
+        g_updaterThread = nullptr;
+    }
     DWORD uiThreadId = 0;
     for (int i = 0; i < 200 && (uiThreadId = g_uiThreadId.load()) == 0; i++) Sleep(5);
     if (uiThreadId != 0) PostThreadMessageW(uiThreadId, WM_QUIT, 0, 0);
@@ -112,11 +136,13 @@ void WhTool_ModUninit() {
     g_uiThreadId.store(0);
     if (g_stopEvent) { CloseHandle(g_stopEvent); g_stopEvent = nullptr; }
     if (g_wakeEvent) { CloseHandle(g_wakeEvent); g_wakeEvent = nullptr; }
+    if (updaterStopped && g_updaterWakeEvent) { CloseHandle(g_updaterWakeEvent); g_updaterWakeEvent = nullptr; }
 }
 
 void WhTool_ModSettingsChanged() {
     LoadSettings();
     if (g_wakeEvent) SetEvent(g_wakeEvent);
+    if (g_updaterWakeEvent) SetEvent(g_updaterWakeEvent);
     if (HWND widget = g_hWidget.load()) {
         PostMessageW(widget, APP_WM_SETTINGS, 0, 0);
         PostMessageW(widget, APP_WM_REPOSITION, 0, 0);

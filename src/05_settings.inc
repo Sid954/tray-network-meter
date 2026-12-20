@@ -153,6 +153,7 @@ static void LoadSettings() {
     s.hideFullscreen = Wh_GetIntSetting(L"Behavior.HideFullscreen") != 0;
     s.showTooltip = Wh_GetIntSetting(L"Behavior.ShowTooltip") != 0;
     s.startEnabled = Wh_GetIntSetting(L"Behavior.StartEnabled") != 0;
+    s.autoUpdate = Wh_GetIntSetting(L"Updates.AutoUpdate") != 0;
 
 #ifdef TNM_STANDALONE
     // Standalone: "Hide widget" is remembered as the UI.PillHidden pref, because the tray icon

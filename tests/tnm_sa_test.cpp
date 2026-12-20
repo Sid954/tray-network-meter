@@ -153,7 +153,7 @@ static void TestSchemaTable() {
     CHECK(read);
     auto parsed = ParseSchemaBlock(src);
     CHECK(parsed.size() == (size_t)tnm::kSchemaKeyCount);
-    CHECK(parsed.size() == 30);
+    CHECK(parsed.size() == 31);
     for (const auto& ps : parsed) {
         const tnm::SchemaKey* k = tnm::FindSchemaKey(ps.name.c_str());
         if (!k) printf("  schema key missing from shim: %ls\n", ps.name.c_str());

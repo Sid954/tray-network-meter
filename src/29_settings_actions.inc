@@ -225,6 +225,20 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
             OpenWindhawkSettings();
             return;
 #endif
+        case SET_CHECK_UPDATE: {
+            if (r.disabled) return;
+            bool openReady = false;
+            UpdateButtonLabel(nullptr, &openReady);
+            if (openReady) {
+                UpdateOpenDownloaded();
+            } else {
+                UpdateRequestCheck(true);
+                TriggerToast(hwnd, L"Checking for updates\u2026", true, 6.0f);
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return;
+        }
         case SET_RULE_REMOVE:
             if (r.rule >= 0 && r.rule < (int)p.capRules.size()) {
                 p.capRules.erase(p.capRules.begin() + r.rule);
@@ -269,6 +283,13 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
             g_setEditBuf = r.value;
             g_anim.caretOn = true;
             StartPopupAnim(hwnd);
+            return;
+        }
+        case SET_TNM_AUTOUPDATE: {
+            const int nv = TNM_GetIntSettingValue(L"Updates.AutoUpdate") ? 0 : 1;
+            TNM_SetIntSetting(L"Updates.AutoUpdate", nv);
+            TNM_ApplySchemaChange(hwnd);
+            TriggerToast(hwnd, nv ? L"Automatic updates on" : L"Automatic updates off", true);
             return;
         }
         case SET_TNM_SHOWPILL:

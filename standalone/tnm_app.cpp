@@ -20,7 +20,7 @@
 #define WH_MOD_ID L"local@tray-network-meter"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.1.0"
+#define WH_MOD_VERSION L"1.2.0"
 #endif
 
 #include "tnm_shim.h"
@@ -57,6 +57,7 @@ static HANDLE g_handleExitEvent = nullptr;
 static HANDLE g_handleShowEvent = nullptr;
 static HANDLE g_singleMutex = nullptr;
 static std::wstring g_importArg;
+static std::wstring g_launcherArg;
 static bool g_logEnabled = false;
 
 // ---------------------------------------------------------------------------
@@ -278,6 +279,57 @@ void TNM_SafeTogglePause() {
 }
 
 // ---------------------------------------------------------------------------
+// In-app updater apply step (host side)
+// ---------------------------------------------------------------------------
+std::wstring TNM_LauncherArg() { return g_launcherArg; }
+
+static bool RunDetached(const std::wstring& exe, const std::wstring& args, const std::wstring& workDir) {
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!args.empty()) cmd += L" " + args;
+    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+    cmdBuf.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (!CreateProcessW(exe.c_str(), cmdBuf.data(), nullptr, nullptr, FALSE, 0, nullptr, workDir.empty() ? nullptr : workDir.c_str(), &si, &pi))
+        return false;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool TNM_UpdateApply(const std::wstring& updateFile) {
+    if (updateFile.empty()) return false;
+    const DWORD attr = GetFileAttributesW(updateFile.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) return false;
+    const size_t slash = updateFile.find_last_of(L"\\/");
+    const std::wstring workDir = slash == std::wstring::npos ? std::wstring() : updateFile.substr(0, slash);
+
+    if (tnm::PortableMode()) {
+        // Portable: replace the launcher that started this copy (when its path is known and
+        // writable), then run a launcher with "--update <this folder>". It asks this copy to
+        // exit, swaps the program files in place, keeps .\data and starts the new copy.
+        std::wstring launcher = updateFile;
+        const std::wstring orig = g_launcherArg;
+        if (!orig.empty() && CompareStringOrdinal(orig.c_str(), -1, updateFile.c_str(), -1, TRUE) != CSTR_EQUAL) {
+            const DWORD oa = GetFileAttributesW(orig.c_str());
+            if (oa != INVALID_FILE_ATTRIBUTES && !(oa & FILE_ATTRIBUTE_DIRECTORY) && CopyFileW(updateFile.c_str(), orig.c_str(), FALSE))
+                launcher = orig;
+        }
+        const std::wstring runDir = launcher == updateFile ? workDir : std::wstring();
+        if (!RunDetached(launcher, L"--update \"" + tnm::ExeDir() + L"\"", runDir)) return false;
+        TNM_RequestExit();
+        return true;
+    }
+
+    // Installed: the new Setup has the same AppId (per-user upgrade in place, data untouched).
+    // /RELAUNCH=1 makes the installer's [Run] entry start the new version after a silent install.
+    if (!RunDetached(updateFile, L"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH=1", workDir)) return false;
+    TNM_RequestExit();
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Explicit Windhawk history import (read-only from the Windhawk folder)
 // ---------------------------------------------------------------------------
 std::wstring TNM_ImportFolderArg() { return g_importArg; }
@@ -434,6 +486,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                     g_logEnabled = true;
                 } else if (wcscmp(argv[i], L"--import") == 0 && i + 1 < argc) {
                     g_importArg = argv[++i];
+                } else if (wcscmp(argv[i], L"--launcher") == 0 && i + 1 < argc) {
+                    g_launcherArg = argv[++i];
                 }
             }
             LocalFree(argv);

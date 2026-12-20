@@ -4817,6 +4817,8 @@ static void TestRound22() {
         CHECK(AppResolverTestAccess::SockAt(r) == ts && AppResolverTestAccess::SvcAt(r) == tv &&
               AppResolverTestAccess::ProcsAt(r) == tp);
         // Only the socket table is due: services and processes stay on the cached snapshot.
+        // Make sure the clock advances at least 1 ms so the refreshed timestamp differs from ts.
+        Sleep(2);
         AppResolverTestAccess::SetSockAt(r, GetTickCount64() - AppResolver::kSockCacheMs - 5);
         r.ResolveTick(pb, 1000, false);
         CHECK(AppResolverTestAccess::SockAt(r) != ts && AppResolverTestAccess::SvcAt(r) == tv &&
@@ -4853,6 +4855,119 @@ static void TestRound22() {
     }
 }
 
+static void TestUpdater() {
+    // Version parsing / comparison
+    CHECK(UpdateCleanVersion(L"v1.2.0") == L"1.2.0");
+    CHECK(UpdateCleanVersion(L" V2.0.0 ") == L"2.0.0");
+    const UpdateVersion v110 = UpdateParseVersion(L"1.1.0");
+    const UpdateVersion v120 = UpdateParseVersion(L"1.2.0");
+    const UpdateVersion v119 = UpdateParseVersion(L"1.1.9");
+    const UpdateVersion v1100 = UpdateParseVersion(L"1.10.0");
+    const UpdateVersion v12 = UpdateParseVersion(L"1.2");
+    const UpdateVersion v1201 = UpdateParseVersion(L"1.2.0.1");
+    CHECK(UpdateCompareVersions(v120, v110) > 0);
+    CHECK(UpdateCompareVersions(v110, v120) < 0);
+    CHECK(UpdateCompareVersions(v120, v12) == 0);
+    CHECK(UpdateCompareVersions(v1100, v119) > 0);
+    CHECK(UpdateCompareVersions(v1201, v120) > 0);
+    CHECK(UpdateCompareVersions(UpdateParseVersion(L"garbage"), UpdateParseVersion(L"0.0.0")) == 0);
+
+    // Release JSON field extraction and asset lookup
+    const std::string json =
+        "{\"tag_name\":\"v9.9.9\",\"name\":\"Tray Network Meter v9.9.9\",\"assets\":["
+        "{\"name\":\"TrayNetworkMeter-Setup-9.9.9.exe\",\"browser_download_url\":\"https://example.invalid/TrayNetworkMeter-Setup-9.9.9.exe\"},"
+        "{\"name\":\"TrayNetworkMeter-9.9.9-Portable.exe\",\"browser_download_url\":\"https://example.invalid/TrayNetworkMeter-9.9.9-Portable.exe\"},"
+        "{\"name\":\"tray-network-meter.wh.cpp\",\"browser_download_url\":\"https://example.invalid/tray-network-meter.wh.cpp\"}]}";
+    std::string tag, url;
+    CHECK(UpdateJsonStringField(json, "tag_name", tag) && tag == "v9.9.9");
+    CHECK(!UpdateJsonStringField(json, "missing_key", tag) && tag.empty());
+    CHECK(UpdateFindAssetUrl(json, "tray-network-meter.wh.cpp", url) && url == "https://example.invalid/tray-network-meter.wh.cpp");
+    CHECK(UpdateFindAssetUrl(json, "TRAYNETWORKMETER-SETUP-9.9.9.EXE", url) && url.find("Setup-9.9.9") != std::string::npos);
+    CHECK(UpdateFindAssetUrl(json, "TrayNetworkMeter-9.9.9-Portable.exe", url) && url.find("Portable") != std::string::npos);
+    CHECK(!UpdateFindAssetUrl(json, "TrayNetworkMeter-Setup-1.2.0.exe", url) && url.empty());
+
+    // Asset names per edition
+    CHECK(UpdateAssetName(UpdateEdition::Installed, L"1.2.0") == L"TrayNetworkMeter-Setup-1.2.0.exe");
+    CHECK(UpdateAssetName(UpdateEdition::Portable, L"1.2.0") == L"TrayNetworkMeter-1.2.0-Portable.exe");
+    CHECK(UpdateAssetName(UpdateEdition::Mod, L"1.2.0") == L"tray-network-meter.wh.cpp");
+
+    // Download sanity check in a throwaway temp folder
+    {
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring dir = std::wstring(tmp) + L"TNM-update-test";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        auto writeFile = [](const std::wstring& path, const char* data, DWORD len) {
+            HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) return false;
+            DWORD w = 0;
+            const BOOL ok = WriteFile(h, data, len, &w, nullptr);
+            CloseHandle(h);
+            return ok && w == len;
+        };
+        const std::wstring okExe = dir + L"\\ok.exe", badExe = dir + L"\\bad.exe";
+        const std::wstring okMod = dir + L"\\ok.wh.cpp", badMod = dir + L"\\bad.wh.cpp";
+        CHECK(writeFile(okExe, "MZ\x90\x00rest", 8));
+        CHECK(writeFile(badExe, "not an exe", 10));
+        CHECK(writeFile(okMod, "// ==WindhawkMod==\n// @id test\n", 27));
+        CHECK(writeFile(badMod, "<html>nope</html>", 17));
+        std::wstring err;
+        CHECK(UpdateVerifyDownloaded(okExe, UpdateEdition::Installed, err));
+        CHECK(!UpdateVerifyDownloaded(badExe, UpdateEdition::Installed, err) && !err.empty());
+        CHECK(UpdateVerifyDownloaded(okMod, UpdateEdition::Mod, err));
+        CHECK(!UpdateVerifyDownloaded(badMod, UpdateEdition::Mod, err) && !err.empty());
+        CHECK(!UpdateVerifyDownloaded(dir + L"\\missing.exe", UpdateEdition::Installed, err));
+        DeleteFileW(okExe.c_str()); DeleteFileW(badExe.c_str());
+        DeleteFileW(okMod.c_str()); DeleteFileW(badMod.c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+
+    // Settings page surface
+    {
+        CHECK(UpdateStatusText().find(L"Tray Network Meter") == 0);
+        bool open = true, busy = true;
+        CHECK(UpdateButtonLabel(&busy, &open) == L"Check for updates");
+        CHECK(!busy && !open);
+        const std::vector<SetRow> rows = BuildSettingsRows(GetUiPrefs(), L"", 0);
+        bool foundCheck = false, foundAuto = false;
+        for (const SetRow& r : rows) {
+            if (r.target == SET_CHECK_UPDATE) {
+                foundCheck = true;
+                CHECK(r.section == L"App updates");
+                CHECK(r.ctl == CTL_BUTTON);
+                CHECK(r.value == L"Check for updates");
+                CHECK(!r.disabled);
+            }
+            if (r.label == L"Automatic updates") {
+                foundAuto = true;
+                CHECK(r.section == L"App updates");
+#ifndef TNM_STANDALONE
+                CHECK(r.target == SET_OPEN_WINDHAWK);
+#endif
+            }
+        }
+        CHECK(foundCheck && foundAuto);
+        // Updates.AutoUpdate schema value flows into Settings.autoUpdate
+        {
+            std::lock_guard<std::mutex> l(whstub::Mx());
+            whstub::SetInts()[L"Updates.AutoUpdate"] = 1;
+        }
+        LoadSettings();
+        CHECK(GetSettings().autoUpdate);
+        {
+            std::lock_guard<std::mutex> l(whstub::Mx());
+            whstub::SetInts()[L"Updates.AutoUpdate"] = 0;
+        }
+        LoadSettings();
+        CHECK(!GetSettings().autoUpdate);
+        {
+            std::lock_guard<std::mutex> l(whstub::Mx());
+            whstub::SetInts().erase(L"Updates.AutoUpdate");
+        }
+        LoadSettings();
+    }
+}
+
 int main() {
     setvbuf(stdout, nullptr, _IONBF, 0);
     // GDI+ is needed by the code paths that measure text (widget view building).
@@ -4886,6 +5001,7 @@ int main() {
     TestRound20();
     TestRound21();
     TestRound22();
+    TestUpdater();
     printf("%d passed, %d failed\n", g_pass, g_fail);
     if (gdipToken) GdiplusShutdown(gdipToken);
     return g_fail == 0 ? 0 : 1;

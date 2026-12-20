@@ -5,6 +5,8 @@ static std::atomic<DWORD> g_uiThreadId{0};
 static std::atomic<bool> g_stopRequested{false};
 static std::thread* g_uiThread = nullptr;
 static std::thread* g_workerThread = nullptr;
+static std::thread* g_updaterThread = nullptr;
+static std::atomic<bool> g_updaterRunning{false};
 
 static void UiThread() {
     DWORD selfId = GetCurrentThreadId();

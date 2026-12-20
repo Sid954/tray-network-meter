@@ -11,6 +11,7 @@ static const wchar_t* kTooltipClass = L"WhTrayNetworkMeterTooltip";
 #define APP_WM_CAPALERT (WM_APP + 4)
 #define APP_WM_LIMIT (WM_APP + 6)
 #define APP_WM_SPEED (WM_APP + 7)
+#define APP_WM_UPDATE (WM_APP + 8)
 
 #define IDT_WIDGET_TIMER 1
 #define IDT_WIDGET_ANIM 2
@@ -77,5 +78,6 @@ struct Settings {
     bool hideFullscreen = true;
     bool showTooltip = true;
     bool startEnabled = true;
+    bool autoUpdate = true;
 };
 

@@ -14,10 +14,11 @@ enum SetTarget {
     SET_RULE_LIMIT, SET_RULE_LIMIT_TEXT, SET_RULE_PERIOD, SET_RULE_WARN, SET_RULE_SCOPE, SET_RULE_ADAPTER, SET_RULE_ACTION, SET_RULE_REMOVE,
     // Round 9: one widget view choice + the Wi-Fi tooltip line.
     SET_W_KIND, SET_W_WIFI_TIP,
-    SET_OPEN_WINDHAWK
+    SET_OPEN_WINDHAWK, SET_CHECK_UPDATE
 #ifdef TNM_STANDALONE
     ,
     // Standalone: the Windhawk schema settings, editable in-app and applied live.
+    SET_TNM_AUTOUPDATE,
     SET_TNM_SHOWPILL, SET_TNM_AUTOSTART, SET_TNM_IMPORT,
     SET_TNM_POS, SET_TNM_GAP, SET_TNM_OFFX, SET_TNM_OFFY,
     SET_TNM_LAYOUT, SET_TNM_SHOWDOWN, SET_TNM_SHOWUP, SET_TNM_BINARY, SET_TNM_UNIT, SET_TNM_DECIMALS,
@@ -49,6 +50,12 @@ struct SettingsLayout {
 
 static const REAL kSetRowGap = 8.0f;
 static const REAL kSetHeadingH = 30.0f;
+
+// 38_updater.inc: update status text, button label, manual check request and "show update file".
+static std::wstring UpdateStatusText();
+static std::wstring UpdateButtonLabel(bool* busyOut = nullptr, bool* openOut = nullptr);
+static void UpdateRequestCheck(bool manual);
+static void UpdateOpenDownloaded();
 
 static int SetEditCode(int target, int rule) { return target * 16 + (rule + 1); }
 static bool MatchesSearch(const std::wstring& hay, const std::wstring& needleLower) {
@@ -204,6 +211,20 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         int imported = g_historyImportedDays.load();
         std::wstring impValue = imported > 0 ? std::to_wstring(imported) + L" days imported" : L"Import";
         add(L"Updates", L"Import Windows history", L"Adds past days from Settings > Network > Data usage (Windows keeps about 60 days)", CTL_BUTTON, SET_BACKFILL, -1, impValue);
+    }
+
+    // App updates (in-app updater; schema key Updates.AutoUpdate)
+    {
+        bool busy = false, openReady = false;
+        const std::wstring btn = UpdateButtonLabel(&busy, &openReady);
+        add(L"App updates", L"Check for updates", UpdateStatusText(), CTL_BUTTON, SET_CHECK_UPDATE, -1, btn, false, 0.0f, 0, 0, 1, L"", busy);
+        const bool autoUpd = schemaSet.autoUpdate;
+#ifdef TNM_STANDALONE
+        add(L"App updates", L"Automatic updates", L"Check for a new release in the background about once a day and install it automatically", CTL_TOGGLE, SET_TNM_AUTOUPDATE, -1, L"", autoUpd);
+#else
+        add(L"App updates", L"Automatic updates", L"Checks for and saves new releases about once a day; change this in Windhawk > Tray Network Meter > Settings", CTL_BUTTON, SET_OPEN_WINDHAWK, -1,
+            autoUpd ? L"On \u00B7 Windhawk" : L"Off \u00B7 Windhawk");
+#endif
     }
 
     // Speed test

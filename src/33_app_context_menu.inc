@@ -727,6 +727,8 @@ static bool PopupPointIsInteractive(HWND hwnd, const POINT& pt) {
     return false;
 }
 
+static void HandleUpdateWm(HWND hwnd);  // 38_updater.inc: update notification toast / tray balloon
+
 static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND: return 1;
@@ -938,6 +940,7 @@ static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         }
         case WM_CLOSE: ClosePopupByUser(); return 0;
         case APP_WM_REFRESH: if (g_popupVisible) InvalidateRect(hwnd, nullptr, FALSE); return 0;
+        case APP_WM_UPDATE: HandleUpdateWm(hwnd); return 0;
         case APP_WM_TOAST: {
             std::wstring msg;
             bool ok = true;

@@ -2,7 +2,7 @@
 // @id              tray-network-meter
 // @name            Tray Network Meter
 // @description     Live download/upload speed beside the system tray, with a modern dashboard for today's graph, per-app & service usage, daily history, monthly breakdown, data cap and CSV export.
-// @version         1.1.0
+// @version         1.2.0
 // @author          Sid
 // @include         explorer.exe
 // @architecture    x86-64
@@ -247,6 +247,11 @@ Widget section holds the widget view choice and the Wi-Fi tooltip switch;
   - StartEnabled: 1
     $name: Start enabled
   $name: Behavior
+- Updates:
+  - AutoUpdate: 1
+    $name: Automatic updates
+    $description: Check GitHub for a new release about once a day and install it automatically (the Windhawk mod saves the new source and shows where it is).
+  $name: Updates
 */
 // ==/WindhawkModSettings==
 

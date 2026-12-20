@@ -91,6 +91,7 @@ static void UnregisterGlobalHotkeys() {
 }
 static HANDLE g_stopEvent = nullptr;
 static HANDLE g_wakeEvent = nullptr;
+static HANDLE g_updaterWakeEvent = nullptr;
 
 static void WakeWorker() {
     if (g_wakeEvent) SetEvent(g_wakeEvent);

@@ -7,7 +7,7 @@
 #define TNM_STANDALONE 1
 #define TNM_PROBE_GRANT_STATE 1
 #define WH_MOD_ID L"tray-network-meter"
-#define WH_MOD_VERSION L"1.1.0"
+#define WH_MOD_VERSION L"1.2.0"
 #include "standalone/tnm_shim.h"
 void TNM_TraySetVisible(bool) {}
 void TNM_UiThreadExiting() {}
@@ -22,6 +22,8 @@ void TNM_RunImportRequest() {}
 void TNM_SafeTogglePause() {}
 std::wstring TNM_PickFolder(HWND, const std::wstring&) { return L""; }
 std::wstring TNM_ImportFolderArg() { return L""; }
+bool TNM_UpdateApply(const std::wstring&) { return false; }
+std::wstring TNM_LauncherArg() { return L""; }
 #include "tray-network-meter.wh.cpp"
 #include <cstdio>
 

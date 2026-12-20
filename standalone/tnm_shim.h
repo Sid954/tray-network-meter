@@ -60,6 +60,7 @@ inline const SchemaKey kSchemaKeys[] = {
     {L"Placement.OffsetX", false, 0, nullptr},
     {L"Placement.OffsetY", false, 0, nullptr},
     {L"Placement.Position", true, 0, L"beforeTray"},
+    {L"Updates.AutoUpdate", false, 1, nullptr},
     {L"Widget.BackgroundOpacity", false, 78, nullptr},
     {L"Widget.BinaryUnits", false, 1, nullptr},
     {L"Widget.CornerRadius", false, 9, nullptr},
@@ -745,3 +746,5 @@ void TNM_SafeTogglePause();              // tray menu: pause / resume tracking
 void TNM_ShowPill(bool show);            // Settings / tray menu: show or hide the pill
 std::wstring TNM_PickFolder(HWND owner, const std::wstring& start);  // folder picker (Import history)
 std::wstring TNM_ImportFolderArg();      // --import <folder> argument (empty when absent)
+bool TNM_UpdateApply(const std::wstring& updateFile);  // updater: launch the downloaded Setup / portable launcher, then exit to apply the update
+std::wstring TNM_LauncherArg();          // --launcher <path>: portable launcher that started this copy (empty when absent)

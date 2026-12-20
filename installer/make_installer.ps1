@@ -6,7 +6,7 @@
 # Inno Setup 6 is located automatically (ISCC on PATH, then the usual install folders,
 # or pass -Iscc). Download: https://jrsoftware.org/isdl.php
 param(
-    [string]$Version = "1.1.0",
+    [string]$Version = "1.2.0",
     [string]$Exe = "",
     [string]$Out = "",
     [string]$Iscc = ""

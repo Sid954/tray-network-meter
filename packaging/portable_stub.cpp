@@ -10,6 +10,7 @@
 // copy from that folder to exit, updates the program files in place, leaves .\data
 // untouched and starts the app again.
 #include <windows.h>
+#include <shellapi.h>
 #include <string>
 
 static bool WriteResource(HINSTANCE inst, int id, const std::wstring& path) {
@@ -72,7 +73,24 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     if (dot == std::wstring::npos) dot = file.size();
     std::wstring stem = file.substr(0, dot);
     if (stem.empty()) stem = L"TrayNetworkMeter-Portable";
-    const std::wstring target = (dir.empty() ? std::wstring() : dir + L"\\") + stem;
+
+    // Optional "--update <folder>" (used by the in-app updater): extract into the folder of the
+    // portable copy that is being updated instead of "<own folder>\<own stem>".
+    std::wstring updateTarget;
+    {
+        int argc = 0;
+        LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+        if (argv) {
+            for (int i = 1; i + 1 < argc; i++) {
+                if (wcscmp(argv[i], L"--update") == 0) updateTarget = argv[i + 1];
+            }
+            LocalFree(argv);
+        }
+        while (!updateTarget.empty() && (updateTarget.back() == L'\\' || updateTarget.back() == L'/')) updateTarget.pop_back();
+        // Never extract to a drive root ("C:") or a too-short relative name - use the normal target.
+        if (updateTarget.size() <= 2) updateTarget.clear();
+    }
+    const std::wstring target = !updateTarget.empty() ? updateTarget : (dir.empty() ? std::wstring() : dir + L"\\") + stem;
 
     if (!CreateDirectoryW(target.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
         Fail(L"Could not create the portable folder:", target +
@@ -108,7 +126,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + appExe + L"\"";
+    // Remember this launcher's path so the in-app updater can replace it in place next time.
+    std::wstring cmd = L"\"" + appExe + L"\" --launcher \"" + self + L"\"";
     if (!CreateProcessW(appExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, target.c_str(), &si, &pi)) {
         Fail(L"Tray Network Meter was extracted but could not be started:", appExe);
         return 1;
