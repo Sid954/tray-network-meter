@@ -12,6 +12,22 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     KillTimer(hwnd, IDT_WIDGET_PULSE);
                     if (IsWindowVisible(hwnd)) { RepositionWidget(hwnd); PaintWidget(hwnd); }
                 }
+                // Auto-dim: when the pref is on and nothing has moved on the pill for a while,
+                // fade to a quieter alpha until the pointer comes back or traffic resumes.
+                {
+                    const int dimSec = g_autoDimSecA.load();
+                    bool dimTarget = false;
+                    if (dimSec > 0 && IsWindowVisible(hwnd) && !g_widgetHovered && !g_widgetPressed && !g_widgetDragging &&
+                        !g_popupVisible && !WidgetIsAnimating()) {
+                        const ULONGLONG lastAct = std::max<ULONGLONG>((ULONGLONG)g_widgetLastTrafficTick.load(), g_widgetLastHoverTick);
+                        if (lastAct > 0 && GetTickCount64() - lastAct >= (ULONGLONG)dimSec * 1000ULL) dimTarget = true;
+                    }
+                    if (dimTarget != g_widgetDimTarget) {
+                        g_widgetDimTarget = dimTarget;
+                        g_widgetAnimTick = GetTickCount64();
+                        SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
+                    }
+                }
                 return 0;
             }
             if (wParam == IDT_WIDGET_LONGPRESS) {
@@ -39,8 +55,9 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_widgetAnimTick = now;
                 bool m1 = StepExp(g_widgetHoverAnim, g_widgetHovered ? 1.0f : 0.0f, 22.0f, dt);
                 bool m2 = StepExp(g_widgetPressAnim, g_widgetPressed ? 1.0f : 0.0f, 28.0f, dt);
+                bool m3 = StepExp(g_widgetDimAnim, g_widgetDimTarget ? 1.0f : 0.0f, 8.0f, dt);
                 PaintWidget(hwnd);
-                if (!m1 && !m2) KillTimer(hwnd, IDT_WIDGET_ANIM);
+                if (!m1 && !m2 && !m3) KillTimer(hwnd, IDT_WIDGET_ANIM);
                 return 0;
             }
             if (wParam == IDT_TOOLTIP_DELAY) {
@@ -52,28 +69,63 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             break;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); PaintWidget(hwnd); EndPaint(hwnd, &ps); return 0; }
-        case WM_MOUSEMOVE:
+        case WM_MOUSEMOVE: {
+            g_widgetLastHoverTick = GetTickCount64();
             if (!g_widgetHovered) {
                 g_widgetHovered = true;
+                g_widgetDimTarget = false;
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
                 g_widgetAnimTick = GetTickCount64();
                 SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
                 if (GetSettings().showTooltip && !g_popupVisible) SetTimer(hwnd, IDT_TOOLTIP_DELAY, 380, nullptr);
             }
+            // Drag-to-place: holding the button and moving the pointer slides the pill along the
+            // taskbar. A small threshold keeps ordinary clicks and long-presses intact.
+            if (g_widgetPressed && !g_widgetDragging && !g_widgetLongPressFired && !g_widgetDblReset) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    const int dx = pt.x - g_dragStartPx, dy = pt.y - g_dragStartPy;
+                    if (abs(dx) > 5 || abs(dy) > 5) {
+                        g_widgetDragging = true;
+                        KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
+                        HideCustomTooltip();
+                        SetCapture(hwnd);
+                    }
+                }
+            }
+            if (g_widgetDragging) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    g_dragOffsetX = pt.x - g_dragStartPx;
+                    g_dragOffsetY = pt.y - g_dragStartPy;
+                    RepositionWidget(hwnd);
+                }
+            }
             return 0;
+        }
         case WM_MOUSELEAVE:
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
             g_widgetHovered = false; g_widgetPressed = false; g_widgetLongPressFired = false; g_widgetDblReset = false;
             HideCustomTooltip();
+            g_widgetLastHoverTick = GetTickCount64();
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
             return 0;
-        case WM_LBUTTONDOWN:
-            // The click action happens on release so a long-press can be told apart from a click.
+        case WM_LBUTTONDOWN: {
+            // The click action happens on release so a long-press (pause) and a drag (move the
+            // pill) can be told apart from a click.
             HideCustomTooltip(); g_widgetPressed = true; g_widgetLongPressFired = false; g_widgetDblReset = false;
+            g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
+            POINT cp{}; GetCursorPos(&cp);
+            g_dragStartPx = cp.x; g_dragStartPy = cp.y;
+            const Settings cs = GetSettings();
+            g_dragBaseOffX = cs.offsetX; g_dragBaseOffY = cs.offsetY;
+            // A click also wakes the pill from its dimmed state.
+            g_widgetLastHoverTick = GetTickCount64();
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
             SetTimer(hwnd, IDT_WIDGET_LONGPRESS, 600, nullptr);
             return 0;
+        }
         case WM_LBUTTONDBLCLK:
             // Double-click on the pill: forget the dragged dashboard position and size and
             // snap back to the default docked spot (the dashboard stays open if it was open).
@@ -88,10 +140,20 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_LBUTTONUP:
             if (g_widgetPressed) {
                 KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
-                const bool longPress = g_widgetLongPressFired, dblReset = g_widgetDblReset;
-                g_widgetLongPressFired = false; g_widgetDblReset = false;
+                const bool longPress = g_widgetLongPressFired, dblReset = g_widgetDblReset, dragged = g_widgetDragging;
+                g_widgetLongPressFired = false; g_widgetDblReset = false; g_widgetDragging = false;
                 g_widgetPressed = false; g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
-                if (!longPress && !dblReset) {
+                if (dragged) {
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    const double sc = GetScaleForWindow(hwnd) > 0.0 ? GetScaleForWindow(hwnd) : 1.0;
+                    const int ox = ClampInt(g_dragBaseOffX + (int)lround((double)g_dragOffsetX / sc), -2000, 2000);
+                    const int oy = ClampInt(g_dragBaseOffY + (int)lround((double)g_dragOffsetY / sc), -200, 200);
+                    g_dragOffsetX = 0; g_dragOffsetY = 0;
+                    Wh_SetIntValue(L"LiveOffsetX", ox);
+                    Wh_SetIntValue(L"LiveOffsetY", oy);
+                    WhTool_ModSettingsChanged();
+                    RepositionWidget(hwnd);
+                } else if (!longPress && !dblReset) {
                     // A click on the speed-test / ping result flash opens the dashboard on Speed.
                     if (WidgetTestResultFlashActive()) g_openTabOverride = (int)PopupTab::Speed;
                     TogglePopup(hwnd);
@@ -101,6 +163,10 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CAPTURECHANGED:
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
             g_widgetLongPressFired = false; g_widgetDblReset = false;
+            if (g_widgetDragging || g_dragOffsetX || g_dragOffsetY) {
+                g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
+                RepositionWidget(hwnd);
+            }
             if (g_widgetPressed) { g_widgetPressed = false; g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr); }
             return 0;
         case WM_INPUT: {
@@ -138,6 +204,11 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case APP_WM_REPOSITION: RepositionWidget(hwnd); return 0;
         case APP_WM_SETTINGS:
             if (!GetSettings().showTooltip) HideCustomTooltip();
+            if (g_autoDimSecA.load() <= 0 && g_widgetDimTarget) {
+                g_widgetDimTarget = false;
+                g_widgetAnimTick = GetTickCount64();
+                SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
+            }
             RepositionWidget(hwnd); PaintWidget(hwnd);
             if (HWND popup = g_hPopup.load()) { UpdatePopupAppearance(popup); InvalidateRect(popup, nullptr, FALSE); }
             return 0;

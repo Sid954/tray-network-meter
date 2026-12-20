@@ -203,6 +203,32 @@ static bool ReadWindowsUsage(int daysBack, std::vector<Flow>& outDays, std::vect
     return true;
 }
 
+// Network cost of the internet connection: true when Windows reports it as metered
+// (Fixed or Variable cost). known=false when WinRT is unavailable or reports Unknown.
+static bool ReadInternetMetered(bool* known) {
+    if (known) *known = false;
+    Api api;
+    if (!api.Init()) return false;
+    bool metered = false, ok = false;
+    void* profile = nullptr;
+    // INetworkInformationStatics slot 7 = GetInternetConnectionProfile; IConnectionProfile slot 9 = GetConnectionCost.
+    if (SUCCEEDED(Slot<FnGetIface>(api.statics, 7)(api.statics, &profile)) && profile) {
+        void* cost = nullptr;
+        if (SUCCEEDED(Slot<FnGetIface>(profile, 9)(profile, &cost)) && cost) {
+            int type = 0;  // IConnectionCost slot 6 = get_NetworkCostType (0 unknown, 1 unrestricted, 2 fixed, 3 variable)
+            if (SUCCEEDED(Slot<FnGetStatus>(cost, 6)(cost, &type))) {
+                if (type == 2 || type == 3) { metered = true; ok = true; }
+                else if (type == 1) { metered = false; ok = true; }
+            }
+            ReleaseObj(cost);
+        }
+        ReleaseObj(profile);
+    }
+    api.Shutdown();
+    if (known) *known = ok;
+    return metered;
+}
+
 }  // namespace usageimport
 
 // Number of days imported from the Windows usage history (shown as a note in the UI).

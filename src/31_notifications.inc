@@ -12,6 +12,7 @@ static void HideDesktopBalloon(HWND hwnd) {
 
 static void ShowDesktopBalloon(HWND hwnd, const std::wstring& title, const std::wstring& text, bool warning) {
     if (!hwnd) return;
+    if (QuietHoursActiveNow()) return;   // v1.3.0: quiet hours silence Windows notifications
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
@@ -36,6 +37,70 @@ static void DrawPopupTabContent(Graphics& g, const PopupLayout& L, const Palette
         case PopupTab::Monthly: DrawMonthlyTab(g, L, pal, F, set, live.combined); break;
         case PopupTab::Speed: DrawSpeedTab(g, L, pal, F); break;
     }
+}
+
+// v1.3.0: first-run welcome card and the keyboard-shortcut sheet (F1 / tray menu). Both draw
+// over the tab content area and are dismissed by any click or Esc.
+static bool OverlayOpen() { return g_showShortcuts || g_showWelcome; }
+
+static void DrawOverlayCard(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
+    const REAL s = L.s;
+    SolidBrush bg(pal.ground);
+    const REAL top = L.contentY - 2 * s, h = (L.contentBottom - L.contentY) + 4 * s;
+    g.FillRectangle(&bg, RectF(0, top, L.W, h));
+    GraphicsState clip = g.Save();
+    g.SetClip(RectF(0, top, L.W, h));
+    const REAL x = L.m + 6 * s, w = L.W - 2 * x;
+    REAL y = L.contentY + 10 * s;
+    DrawTextIn(g, g_showWelcome ? L"Welcome to Tray Network Meter" : L"Keyboard shortcuts and gestures", F.title,
+               pal.text, x, y, w, 26 * s, StringAlignmentNear, true);
+    y += 28 * s;
+    struct Row { const wchar_t* key; const wchar_t* desc; };
+    static const Row kWelcomeRows[] = {
+        {L"Pill", L"Live download and upload speed in the taskbar. Click it to open this dashboard."},
+        {L"Today", L"Last 60 seconds, 60 minutes or 24 hours plus today's top apps and hourly usage."},
+        {L"Apps", L"What is using bandwidth right now, in the last hour, today or over 30 days."},
+        {L"Daily / Monthly", L"Day-by-day history, monthly totals, data limits and the cap forecast."},
+        {L"Speed", L"Speed tests and ping against public testers; results are kept in history."},
+        {L"Pill menu", L"Right-click the pill for traffic source, theme, restore internet and more."},
+        {L"Move it", L"Drag the pill along the taskbar. Double-click it to re-dock the dashboard."},
+        {L"Shortcuts", L"Press F1 any time for the full list of keys and pill gestures."},
+    };
+    static const Row kShortcutRows[] = {
+        {L"Ctrl+Alt+N", L"Open or close the dashboard"},
+        {L"Ctrl+Alt+P", L"Pause or resume tracking"},
+        {L"Ctrl+Alt+S", L"Run a speed test (and open Speed)"},
+        {L"1 \u2013 5", L"Switch tab"},
+        {L"\u2190 / \u2192", L"Previous / next tab"},
+        {L"F1", L"This shortcut sheet"},
+        {L"Esc", L"Close the dashboard (or this sheet)"},
+        {L"Tab", L"Move keyboard focus (Shift+Tab goes back)"},
+        {L"Enter / Space", L"Activate the focused control"},
+        {L"Left / Right", L"Adjust a focused slider or choice"},
+        {L"F3 / Ctrl+F", L"Search settings"},
+        {L"Click pill", L"Open or close the dashboard"},
+        {L"Drag pill", L"Move the pill along the taskbar"},
+        {L"Long-press", L"Pause or resume tracking"},
+        {L"Double-click", L"Re-dock the dashboard"},
+        {L"Wheel", L"Change the pill view"},
+        {L"Middle-click", L"Cycle the pill view"},
+        {L"Right-click", L"Menu: what's using bandwidth, restore internet, source, theme"},
+    };
+    const Row* rows = g_showWelcome ? kWelcomeRows : kShortcutRows;
+    const int n = g_showWelcome ? (int)(sizeof(kWelcomeRows) / sizeof(kWelcomeRows[0]))
+                                : (int)(sizeof(kShortcutRows) / sizeof(kShortcutRows[0]));
+    const REAL avail = (L.contentBottom - 26 * s) - y;
+    const REAL step = ClampFloat(avail / (REAL)std::max(1, n), 15.0f * s, 25.0f * s);
+    const REAL keyW = std::min(150.0f * s, w * 0.28f);
+    for (int i = 0; i < n; i++) {
+        DrawTextIn(g, rows[i].key, F.monoBold, pal.text, x, y, keyW, step, StringAlignmentNear, true);
+        DrawTextIn(g, rows[i].desc, F.small, MixColor(pal.muted, pal.text, 0.40f), x + keyW + 10 * s, y, w - keyW - 10 * s,
+                   step, StringAlignmentNear, true);
+        y += step;
+    }
+    DrawTextIn(g, L"Click anywhere to continue", F.smallBold, pal.accent, x, L.contentBottom - 24 * s, w, 20 * s,
+               StringAlignmentNear, true);
+    g.Restore(clip);
 }
 
 static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& set, const LiveInfo& live) {
@@ -135,6 +200,7 @@ static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& 
             DrawPopupTabContent(g, L, pal, F, set, live, g_tab);
         }
         g.ResetTransform();
+        if (OverlayOpen()) DrawOverlayCard(g, L, pal, F);
     }
 
     Color srcFill = MixColor(pal.surface, pal.surfaceHover, g_anim.hover[HIT_SOURCE]);
@@ -281,6 +347,8 @@ static void HidePopupIfVisible() {
         ShowWindow(popup, SW_HIDE);
         g_popupVisible = false;
         g_popupResizing = false;
+        g_showShortcuts = false;
+        if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
         g_popupHiddenAt = GetTickCount64();
         // Release the dashboard's large surfaces while it is closed.
         FreePopupBackBuffer();
@@ -443,6 +511,8 @@ static void TogglePopup(HWND widget) {
     if (g_showSettings) { CommitSettingsEdit(false); g_showSettings = false; }
     g_setEdit = kEditNone; g_setEditBuf.clear(); g_setHoverRow = -1; g_setHoverPart = -1; g_setDragRow = -1;
     g_setSearch.clear();
+    g_showShortcuts = false;
+    g_showWelcome = Wh_GetIntValue(L"UI.FirstRun", 1) != 0;
     {
         UiPrefs up = GetUiPrefs();
         if (g_openTabOverride >= 0 && g_openTabOverride < kPopupTabCount) {
@@ -485,3 +555,32 @@ static void TogglePopup(HWND widget) {
     StartPopupAnim(popup);
 }
 
+
+// v1.3.0: overlays and the "What's using bandwidth?" shortcut.
+static void SwitchPopupTab(HWND hwnd, PopupTab next);   // 32_popup_interaction.inc
+
+static void OpenShortcutsOverlay() {
+    HWND widget = g_hWidget.load();
+    if (!widget) return;
+    if (!g_popupVisible) TogglePopup(widget);
+    g_showWelcome = false;
+    g_showShortcuts = true;
+    if (HWND popup = g_hPopup.load()) { StartPopupAnim(popup); InvalidateRect(popup, nullptr, FALSE); }
+}
+
+static void OpenWhatsUsingBandwidth() {
+    HWND widget = g_hWidget.load();
+    if (!widget) return;
+    if (!g_popupVisible) {
+        g_openTabOverride = (int)PopupTab::Apps;
+        TogglePopup(widget);
+    }
+    g_showWelcome = false;
+    g_showShortcuts = false;
+    Wh_SetIntValue(L"UI.FirstRun", 0);
+    g_appFilter = AppFilter::All;
+    g_appTimeframe = AppTimeframe::Live;
+    g_appSort = AppSort::Speed;
+    g_appSortAsc = false;
+    if (HWND popup = g_hPopup.load()) SwitchPopupTab(popup, PopupTab::Apps);
+}

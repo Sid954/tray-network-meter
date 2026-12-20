@@ -327,6 +327,14 @@ static void ShowAppContextMenu(HWND hwnd, const AppRowView& app, POINT screenPt)
 
 static void HandlePopupClick(HWND hwnd, int x, int y) {
     POINT pt{x, y};
+    if (OverlayOpen()) {
+        // Any click dismisses the welcome card / shortcut sheet.
+        g_showShortcuts = false;
+        if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+        StartPopupAnim(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     PopupLayout L = BuildPopupLayout(hwnd);
 
     // A pinned graph card stays open until the user clicks the same bucket again, picks another
@@ -528,6 +536,15 @@ static void HandlePopupClick(HWND hwnd, int x, int y) {
             g_speedSubView = 2; g_hoverRow = -1; StartPopupAnim(hwnd); InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
+        if (HitRect(L.speedShareBtn, pt)) {
+            const std::wstring txt = SpeedShareText();
+            if (!txt.empty()) {
+                if (CopyTextToClipboard(hwnd, txt)) TriggerToast(hwnd, L"Speed result copied to clipboard");
+                else TriggerToast(hwnd, L"Could not copy the result", false);
+            } else TriggerToast(hwnd, L"Run a speed test first", false);
+            StartPopupAnim(hwnd); InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         if (HitRect(L.speedHistClear, pt)) {
             if (!g_speedRunning.load() && !SpeedGetHistory().empty()) {
                 SpeedClearHistory();
@@ -675,6 +692,7 @@ static void HandlePopupMouseMove(HWND hwnd, int x, int y) {
 }
 
 static void HandlePopupWheel(HWND hwnd, short delta, int screenX, int screenY) {
+    if (OverlayOpen()) return;
     POINT pt{screenX, screenY};
     ScreenToClient(hwnd, &pt);
     PopupLayout L = BuildPopupLayout(hwnd);
@@ -865,6 +883,21 @@ static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             break;
         case WM_KEYDOWN:
             if (HandleSettingsEditKey(hwnd, wParam)) return 0;
+            if (wParam == VK_F1) {
+                if (g_showShortcuts) g_showShortcuts = false;
+                else { g_showShortcuts = true; g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (OverlayOpen() && wParam == VK_ESCAPE) {
+                g_showShortcuts = false;
+                if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (OverlayOpen()) return 0;   // the welcome card / shortcut sheet is modal to the keyboard
             if (wParam == VK_ESCAPE) {
                 if (g_showSettings) { CloseSettingsPage(hwnd); return 0; }
                 if (!g_selectedAppKey.empty()) {

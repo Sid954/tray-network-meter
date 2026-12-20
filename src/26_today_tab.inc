@@ -934,7 +934,39 @@ struct CapForecast {
     std::wstring text;
 };
 
-static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int dayOfMonth, int daysInMonth, int month /* 1..12 */) {
+// v1.3.0: billing-cycle window from the chosen start day (1 = calendar month).
+struct BillingCycle {
+    int32_t startDay = 0, endDay = 0;
+    int cycleDay = 1, cycleDays = 1;
+};
+static BillingCycle ComputeBillingCycle(int32_t today, int billingDay) {
+    int y = 0, m = 0, d = 0;
+    CivilFromDays(today, &y, &m, &d);
+    BillingCycle c;
+    if (billingDay <= 1) {
+        c.startDay = (int32_t)DaysFromCivil(y, (unsigned)m, 1);
+        c.cycleDays = DaysInMonth(y, m);
+        c.endDay = c.startDay + c.cycleDays - 1;
+        c.cycleDay = ClampInt(d, 1, c.cycleDays);
+        return c;
+    }
+    auto anchor = [&](int yy, int mm) -> int32_t {
+        const int dd = ClampInt(billingDay, 1, DaysInMonth(yy, mm));
+        return (int32_t)DaysFromCivil(yy, (unsigned)mm, (unsigned)dd);
+    };
+    int py = y, pm = m - 1;
+    if (pm < 1) { pm = 12; py--; }
+    int ny = y, nm = m + 1;
+    if (nm > 12) { nm = 1; ny++; }
+    if (d >= billingDay) { c.startDay = anchor(y, m); c.endDay = anchor(ny, nm) - 1; }
+    else { c.startDay = anchor(py, pm); c.endDay = anchor(y, m) - 1; }
+    c.cycleDays = std::max(1, (int)(c.endDay - c.startDay + 1));
+    c.cycleDay = ClampInt((int)(today - c.startDay + 1), 1, c.cycleDays);
+    return c;
+}
+
+static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int dayOfMonth, int daysInMonth, int month /* 1..12 */,
+                                      bool cycleMode = false) {
     CapForecast f;
     if (!std::isfinite(capBytes) || capBytes <= 0.0 || daysInMonth <= 0) return f;
     dayOfMonth = ClampInt(dayOfMonth, 1, daysInMonth);
@@ -951,10 +983,11 @@ static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int d
         f.text = over > 0 ? L"Cap reached \u00B7 " + FormatBytes(over) + L" over" : std::wstring(L"Monthly cap reached");
         return f;
     }
-    if (usedBytes == 0) { f.text = L"No usage recorded yet this month"; return f; }
+    if (usedBytes == 0) { f.text = cycleMode ? L"No usage recorded yet this cycle" : L"No usage recorded yet this month"; return f; }
     if (daysAfter <= 0) {
         f.lastDay = true;
-        f.text = L"Last day of the month \u00B7 " + FormatBytes((uint64_t)llround(f.remainingBytes)) + L" left in cap";
+        f.text = std::wstring(cycleMode ? L"Last day of the cycle \u00B7 " : L"Last day of the month \u00B7 ") +
+                 FormatBytes((uint64_t)llround(f.remainingBytes)) + L" left in cap";
         return f;
     }
     const double needDays = (capBytes - used) / f.paceBytesPerDay;   // pace > 0 here
@@ -964,11 +997,13 @@ static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int d
         f.willExceed = true;
         f.reachDay = dayOfMonth + std::max(1, daysToReach);
         wchar_t b[64];
-        swprintf(b, 64, L"At this pace: cap reached on %d %ls", f.reachDay, mon);
+        if (cycleMode) swprintf(b, 64, L"At this pace: cap reached on cycle day %d", f.reachDay);
+        else swprintf(b, 64, L"At this pace: cap reached on %d %ls", f.reachDay, mon);
         f.text = std::wstring(b) + L" \u00B7 to avoid it, " + budget;
     } else {
         wchar_t b[80];
-        swprintf(b, 80, L"At this pace: %.0f%% of cap by %d %ls", f.projectedBytes / capBytes * 100.0, daysInMonth, mon);
+        if (cycleMode) swprintf(b, 80, L"At this pace: %.0f%% of cap by cycle end", f.projectedBytes / capBytes * 100.0);
+        else swprintf(b, 80, L"At this pace: %.0f%% of cap by %d %ls", f.projectedBytes / capBytes * 100.0, daysInMonth, mon);
         f.text = std::wstring(b) + L" \u00B7 to stay under, " + budget;
     }
     return f;
@@ -1000,11 +1035,23 @@ static void DrawMonthlyTab(Graphics& g, const PopupLayout& L, const Palette& pal
     if (L.hasCap && monthCapGB > 0) {
         DrawBentoCard(g, L.capRect, pal, s);
         double capBytes = (double)monthCapGB * 1024.0 * 1024.0 * 1024.0;
-        double ratio = capBytes > 0 ? (double)mt.Total() / capBytes : 0.0, pct = ratio * 100.0;
+        // v1.3.0: the cap counts the billing cycle when it starts on a day other than the 1st.
+        const int billDay = ClampInt(GetUiPrefs().billingDay, 1, 28);
+        uint64_t capUsed = mt.Total();
+        int capDay = dayOfMonth, capDays = daysThisMonth;
+        if (billDay > 1) {
+            const BillingCycle bc = ComputeBillingCycle(today, billDay);
+            capDay = bc.cycleDay; capDays = bc.cycleDays;
+            uint64_t sum = 0;
+            for (const auto& kv : g_history.GetDays())
+                if (kv.first >= bc.startDay && kv.first <= bc.endDay && kv.first <= today) sum += kv.second.Total();
+            capUsed = sum;
+        }
+        double ratio = capBytes > 0 ? (double)capUsed / capBytes : 0.0, pct = ratio * 100.0;
         bool over = ratio >= 1.0, warn = pct >= (double)set.capWarnPercent;
         Color barColor = over ? pal.danger : (warn ? pal.warn : pal.accentWarm);
-        DrawTextIn(g, L"Monthly cap", F.smallBold, pal.muted, L.capRect.X + 14 * s, L.capRect.Y + 7 * s, 140 * s, 16 * s, StringAlignmentNear);
-        wchar_t buf[192]; swprintf(buf, 192, L"%ls of %ls  \u00B7  %.1f%%", FormatBytes(mt.Total()).c_str(), FormatBytes((uint64_t)llround(capBytes)).c_str(), pct);
+        DrawTextIn(g, billDay > 1 ? L"Cycle cap" : L"Monthly cap", F.smallBold, pal.muted, L.capRect.X + 14 * s, L.capRect.Y + 7 * s, 140 * s, 16 * s, StringAlignmentNear);
+        wchar_t buf[192]; swprintf(buf, 192, L"%ls of %ls  \u00B7  %.1f%%", FormatBytes(capUsed).c_str(), FormatBytes((uint64_t)llround(capBytes)).c_str(), pct);
         DrawTextIn(g, buf, F.smallBold, over ? pal.danger : (warn ? pal.warn : pal.text), L.capRect.X + 140 * s, L.capRect.Y + 7 * s, L.capRect.Width - 154 * s, 16 * s, StringAlignmentFar, true);
         REAL barX = L.capRect.X + 14 * s, barY = L.capRect.Y + 29 * s, barW = L.capRect.Width - 28 * s, barH = 7 * s;
         FillRoundRect(g, barX, barY, barW, barH, barH / 2, pal.track);
@@ -1012,7 +1059,7 @@ static void DrawMonthlyTab(Graphics& g, const PopupLayout& L, const Palette& pal
         if (fillW > 0.5f) FillRoundRect(g, barX, barY, std::max(fillW, barH), barH, barH / 2, barColor);
         if (set.capWarnPercent > 0 && set.capWarnPercent < 100) DrawHairline(g, barX + barW * ((REAL)set.capWarnPercent / 100.0f) - 0.5f * s, barY - 2 * s, std::max(1.0f, s), WithAlpha(pal.text, 130), barH + 4 * s);
         // Forecast line under the bar: when the cap would be hit at this pace and the daily budget.
-        const CapForecast fc = ComputeCapForecast(mt.Total(), capBytes, dayOfMonth, daysThisMonth, st.wMonth);
+        const CapForecast fc = ComputeCapForecast(capUsed, capBytes, capDay, capDays, st.wMonth, billDay > 1);
         if (!fc.text.empty())
             DrawFittedText(g, fc.text, F.tiny, over ? pal.danger : (fc.willExceed ? pal.warn : pal.muted),
                            L.capRect.X + 14 * s, L.capRect.Y + 39 * s, L.capRect.Width - 28 * s, 15 * s, StringAlignmentNear, 0.0f, 0.7f);
@@ -1297,6 +1344,35 @@ static void DrawSpeedHistoryChart(Graphics& g, const RectF& area, const std::vec
                         F.tiny, pal.faint, s);
 }
 
+static bool SpeedHasAnyResult() {
+    if (SpeedGetHeadline().result.valid) return true;
+    for (const SpeedResult& r : SpeedGetTesters()) if (r.valid && (r.downMB > 0.0 || r.latencyMs > 0.0)) return true;
+    return false;
+}
+
+// v1.3.0: plain-text summary copied by the Speed tab's "Copy result" button.
+static std::wstring SpeedShareText() {
+    std::wstring out;
+    const SpeedHeadline head = SpeedGetHeadline();
+    if (head.result.valid) out += L"Tray Network Meter \u00B7 speed test \u00B7 " + SpeedLocalTimeText(head.result.whenUnix) + L"\r\n";
+    bool any = false;
+    auto line = [&](const SpeedResult& r) {
+        out += L"\u25BC " + FormatMbps(r.downMbps) + L" Mbps  \u00B7  \u25B2 " + (r.upMB > 0.0 ? FormatMbps(r.upMbps) + L" Mbps" : std::wstring(L"n/a"));
+        if (r.latencyMs > 0.0) {
+            out += L"  \u00B7  ping " + FormatMs(r.latencyMs) + L" ms";
+            if (r.jitterMs > 0.0) out += L" (jitter " + FormatMs(r.jitterMs) + L" ms)";
+            if (r.loadedMs > 0.0) out += L", loaded " + FormatMs(r.loadedMs) + L" ms";
+        }
+        const int si = SpeedSourceIndexById(r.id);
+        if (si >= 0) out += std::wstring(L"  \u00B7  ") + kSpeedSources[si].name;
+        out += L"\r\n";
+        any = true;
+    };
+    for (const SpeedResult& r : SpeedGetTesters()) if (r.valid && r.downMB > 0.0) line(r);
+    if (!any && head.result.valid) line(head.result);
+    return any ? out : std::wstring();
+}
+
 static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
     REAL s = L.s;
     const bool running = g_speedRunning.load();
@@ -1326,8 +1402,10 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
     bool activePhase[3] = {false, false, false};
     if (haveLive) {
         const SpeedSource& src = kSpeedSources[ClampInt(liveIdx >= 0 ? liveIdx : sel, 0, kSpeedSourceCount - 1)];
-        if (live.latencyMs > 0.0) { cards[2].value = FormatMs(live.latencyMs) + L" ms"; cards[2].cap = FormatMs(live.jitterMs) + L" ms jitter"; }
-        else { cards[2].cap = L"round trip  \u00B7  testing\u2026"; activePhase[2] = true; }
+        if (live.latencyMs > 0.0) {
+            cards[2].value = FormatMs(live.latencyMs) + L" ms"; cards[2].cap = FormatMs(live.jitterMs) + L" ms jitter";
+            if (live.loadedMs > 0.0) cards[2].cap += L"  \u00B7  loaded " + FormatMs(live.loadedMs) + L" ms";
+        } else { cards[2].cap = L"round trip  \u00B7  testing\u2026"; activePhase[2] = true; }
         if (live.downMB > 0.0) { cards[0].value = FormatMbps(live.downMbps) + L" Mbps"; cards[0].cap = std::wstring(L"Mbps  \u00B7  ") + src.name; }
         else if (phase == SPEED_DOWNLOAD) {
             // The first kSpeedWarmupMs of the phase is discarded, so no rate is shown yet.
@@ -1351,7 +1429,10 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
             cards[0].cap = head.srcIdx >= 0 ? std::wstring(L"Mbps  \u00B7  ") + kSpeedSources[head.srcIdx].name : std::wstring(L"Mbps  \u00B7  best result");
         }
         if (h.valid && h.upMB > 0.0) cards[1].value = FormatMbps(h.upMbps) + L" Mbps";
-        if (h.valid && h.latencyMs > 0.0) { cards[2].value = FormatMs(h.latencyMs) + L" ms"; cards[2].cap = FormatMs(h.jitterMs) + L" ms jitter"; }
+        if (h.valid && h.latencyMs > 0.0) {
+            cards[2].value = FormatMs(h.latencyMs) + L" ms"; cards[2].cap = FormatMs(h.jitterMs) + L" ms jitter";
+            if (h.loadedMs > 0.0) cards[2].cap += L"  \u00B7  loaded " + FormatMs(h.loadedMs) + L" ms";
+        }
     } else {
         cards[0].cap = L"Mbps  \u00B7  queued"; cards[1].cap = L"Mbps  \u00B7  queued"; cards[2].cap = L"round trip  \u00B7  queued";
     }
@@ -1380,19 +1461,23 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
                        StringAlignmentCenter, 4 * s, 0.72f);
     };
     const bool pingView = g_speedSubView == 1;
+    const bool canShare = SpeedHasAnyResult();
     if (pingView) {
         // Ping testers sub-tab: only Ping all (plus Cancel while a job is running).
         drawBtn(L.speedPingBtn, regionNow ? L"Pinging\u2026" : L"Ping all", HIT_SPEED_PING, false, running);
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
     } else if (historyView) {
         // History sub-tab: measure the selected tester again, or wipe the saved log.
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
         else drawBtn(L.speedRunBtn, L"Run test", HIT_SPEED_RUN, true, false);
         drawBtn(L.speedHistClear, L"Clear history", HIT_SPEED_HIST_CLEAR, false, running || hist.empty());
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
     } else {
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
         else drawBtn(L.speedRunBtn, L"Run test", HIT_SPEED_RUN, true, false);
         drawBtn(L.speedAllBtn, g_speedSweep.load() ? L"Testing\u2026" : L"Test all", HIT_SPEED_ALL, false, running);
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
 
         // Parallel connections selector [- N +] (fixed while a job runs)
         {
@@ -1617,6 +1702,7 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
                 DrawFittedText(g, nm, F.bodyBold, pal.text, view.X + 2 * s, textTop, w * 0.46f - 8 * s, listNameH, StringAlignmentNear, 0.0f, 0.74f);
                 std::wstring sub = SpeedLocalTimeText(hr.whenUnix);
                 if (hr.latencyMs > 0.0) sub += L" \u00B7 " + FormatMs(hr.latencyMs) + L" ms";
+                if (hr.loadedMs > 0.0) sub += L" \u00B7 loaded " + FormatMs(hr.loadedMs) + L" ms";
                 DrawFittedText(g, sub, F.tiny, pal.faint, view.X + 2 * s, textTop + listNameH, w * 0.46f - 8 * s, listSubH, StringAlignmentNear, 0.0f, 0.8f);
                 const bool downOk = hr.downMB > 0.0, upOk = hr.upMB > 0.0;
                 const REAL numY = rY + (rowH - listNumH) / 2.0f;

@@ -2,7 +2,7 @@
 // @id              tray-network-meter
 // @name            Tray Network Meter
 // @description     Live download/upload speed beside the system tray, with a modern dashboard for today's graph, per-app & service usage, daily history, monthly breakdown, data cap and CSV export.
-// @version         1.2.1
+// @version         1.3.0
 // @author          Sid
 // @include         explorer.exe
 // @architecture    x86-64
@@ -436,6 +436,25 @@ static std::wstring Trim(const std::wstring& s) {
     return s.substr(a, b - a);
 }
 
+// Copies Unicode text to the clipboard (CF_UNICODETEXT). Returns false when the clipboard is busy.
+static bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (mem) {
+        if (void* dst = GlobalLock(mem)) {
+            memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem)) ok = true;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
 static bool ParseColor(const std::wstring& text, DWORD* outRgb) {
     std::wstring t = Trim(text);
     if (t.empty()) return false;
@@ -737,6 +756,14 @@ static void LoadSettings() {
     s.gap = ClampInt(Wh_GetIntSetting(L"Placement.Gap"), 0, 120);
     s.offsetX = ClampInt(Wh_GetIntSetting(L"Placement.OffsetX"), -2000, 2000);
     s.offsetY = ClampInt(Wh_GetIntSetting(L"Placement.OffsetY"), -200, 200);
+    {
+        // v1.3.0: the pill can be dragged along the taskbar; the committed offset wins over the
+        // schema value until the Placement sliders are moved again or placement is reset.
+        const int lx = Wh_GetIntValue(L"LiveOffsetX", INT_MIN);
+        const int ly = Wh_GetIntValue(L"LiveOffsetY", INT_MIN);
+        if (lx != INT_MIN && lx >= -2000 && lx <= 2000) s.offsetX = lx;
+        if (ly != INT_MIN && ly >= -200 && ly <= 200) s.offsetY = ly;
+    }
 
     std::wstring layoutStr = ReadStringSetting(L"Widget.Layout");
     WCHAR prevLayout[64] = {};
@@ -894,6 +921,25 @@ struct UiPrefs {
     // right-click menu, middle-click, wheel). The only remaining widget pref is the
     // Wi-Fi details line in the hover tooltip.
     int wWifiTip = 1;        // Wi-Fi details line in the hover tooltip
+    // v1.3.0: metered/battery awareness, notification controls, billing cycle, idle dim, log.
+    int pauseOnMetered = 0;  // pause tracking while the internet connection is metered
+    int pauseOnBattery = 0;  // pause tracking while the PC runs on battery
+    int notifyUpdates = 1;   // desktop notification when an update is ready
+    int quietEnabled = 0;    // suppress desktop notifications during quiet hours
+    int quietStart = 22 * 60;  // minutes from midnight (30-minute steps)
+    int quietEnd = 7 * 60;
+    int billingDay = 1;      // day of month the monthly cap cycle starts (1..28)
+    int autoDimSec = 0;      // 0 = off; 10/30/60 s without traffic or hover before the pill dims
+    int diagLog = 0;         // append events to diagnostics.log in the data folder
+};
+
+static const int kQuietStepMin = 30;
+static const int kBillingDayOptions[4] = {1, 5, 10, 15};
+static const int kAutoDimOptions[4] = {0, 10, 30, 60};
+static const int kDiagLogOptions[2] = {0, 1};
+static const int kQuietTimeOptions[48] = {
+    0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 420, 450, 480, 510, 540, 570, 600, 630, 660, 690,
+    720, 750, 780, 810, 840, 870, 900, 930, 960, 990, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260, 1290, 1320, 1350, 1380, 1410,
 };
 
 // The monthly cap used everywhere: an in-app value once the user sets one, otherwise the
@@ -924,6 +970,74 @@ static std::atomic<int> g_minShowBpsA{0};
 static std::atomic<int> g_widgetWifiTipA{1};
 static std::atomic<int> g_hotkeysEnabledA{1};
 static std::atomic<int> g_spikeToastMBA{0};
+static std::atomic<int> g_pauseMeteredA{0};
+static std::atomic<int> g_pauseBatteryA{0};
+static std::atomic<int> g_notifyUpdatesA{1};
+static std::atomic<int> g_quietEnabledA{0};
+static std::atomic<int> g_quietStartA{22 * 60};
+static std::atomic<int> g_quietEndA{7 * 60};
+static std::atomic<int> g_billingDayA{1};
+static std::atomic<int> g_autoDimSecA{0};
+static std::atomic<int> g_diagLogA{0};
+static std::atomic<bool> g_meteredConnA{false};   // last probed: internet connection is metered
+static std::atomic<bool> g_onBatteryA{false};     // last probed: running on battery
+static std::atomic<int> g_envPauseReasonA{0};     // 0 none, 1 metered, 2 battery, 3 both (tracking auto-paused)
+
+// True while the configured quiet-hours window covers the current local time.
+static bool QuietHoursActiveNow() {
+    if (!g_quietEnabledA.load()) return false;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const int m = st.wHour * 60 + st.wMinute;
+    const int s = ClampInt(g_quietStartA.load(), 0, 1439), e = ClampInt(g_quietEndA.load(), 0, 1439);
+    if (s == e) return false;
+    return s < e ? (m >= s && m < e) : (m >= s || m < e);
+}
+
+static std::wstring FormatMinutesHm(int minutes) {
+    minutes = ((minutes % 1440) + 1440) % 1440;
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%02d:%02d", minutes / 60, minutes % 60);
+    return buf;
+}
+
+// Diagnostics log: appends to diagnostics.log in the data folder while the pref is on.
+static std::mutex g_diagLogMx;
+static void DiagLog(const wchar_t* fmt, ...) {
+    if (!g_diagLogA.load() || !fmt) return;
+    wchar_t msg[768];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    WCHAR dir[MAX_PATH] = {};
+    if (Wh_GetModStoragePath(dir, ARRAYSIZE(dir)) == 0 || !dir[0]) return;
+    std::wstring path = std::wstring(dir) + L"\\diagnostics.log";
+    std::lock_guard<std::mutex> lock(g_diagLogMx);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 512 * 1024) {
+        CloseHandle(h);
+        MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t line[1024];
+    swprintf(line, 1024, L"%04u-%02u-%02u %02u:%02u:%02u %s\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (n > 1) {
+        std::string utf8((size_t)n - 1, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), n - 1, nullptr, nullptr);
+        DWORD wrote = 0;
+        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+    }
+    CloseHandle(h);
+}
 
 // Reads a string value from Windhawk mod storage, growing the buffer as needed.
 // Wh_GetStringValue returns 0 both for a missing value and for a buffer that is too
@@ -1007,6 +1121,15 @@ static void PublishUiPrefsLocked() {
     g_widgetWifiTipA.store(g_uiPrefs.wWifiTip ? 1 : 0);
     g_hotkeysEnabledA.store(g_uiPrefs.hotkeys ? 1 : 0);
     g_spikeToastMBA.store(kSpikeToastOptions[SpikeToastOptionIndex(g_uiPrefs.spikeToastMB)]);
+    g_pauseMeteredA.store(g_uiPrefs.pauseOnMetered ? 1 : 0);
+    g_pauseBatteryA.store(g_uiPrefs.pauseOnBattery ? 1 : 0);
+    g_notifyUpdatesA.store(g_uiPrefs.notifyUpdates ? 1 : 0);
+    g_quietEnabledA.store(g_uiPrefs.quietEnabled ? 1 : 0);
+    g_quietStartA.store(ClampInt(g_uiPrefs.quietStart, 0, 1439) / kQuietStepMin * kQuietStepMin);
+    g_quietEndA.store(ClampInt(g_uiPrefs.quietEnd, 0, 1439) / kQuietStepMin * kQuietStepMin);
+    g_billingDayA.store(ClampInt(g_uiPrefs.billingDay, 1, 28));
+    g_autoDimSecA.store(kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, g_uiPrefs.autoDimSec)]);
+    g_diagLogA.store(g_uiPrefs.diagLog ? 1 : 0);
 }
 
 static void LoadUiPrefs() {
@@ -1029,6 +1152,15 @@ static void LoadUiPrefs() {
     p.monthlyCapGB = ClampInt(Wh_GetIntValue(L"UI.MonthlyCapGB", -1), -1, 100000);
     p.capRules = ParseCapRules(ReadStoredValue(L"UI.CapRules"));
     p.wWifiTip = Wh_GetIntValue(L"UI.Widget.WifiTip", p.wWifiTip) != 0 ? 1 : 0;
+    p.pauseOnMetered = Wh_GetIntValue(L"UI.PauseOnMetered", p.pauseOnMetered) != 0 ? 1 : 0;
+    p.pauseOnBattery = Wh_GetIntValue(L"UI.PauseOnBattery", p.pauseOnBattery) != 0 ? 1 : 0;
+    p.notifyUpdates = Wh_GetIntValue(L"UI.NotifyUpdates", p.notifyUpdates) != 0 ? 1 : 0;
+    p.quietEnabled = Wh_GetIntValue(L"UI.QuietEnabled", p.quietEnabled) != 0 ? 1 : 0;
+    p.quietStart = ClampInt(Wh_GetIntValue(L"UI.QuietStart", p.quietStart), 0, 1439) / kQuietStepMin * kQuietStepMin;
+    p.quietEnd = ClampInt(Wh_GetIntValue(L"UI.QuietEnd", p.quietEnd), 0, 1439) / kQuietStepMin * kQuietStepMin;
+    p.billingDay = ClampInt(Wh_GetIntValue(L"UI.BillingDay", p.billingDay), 1, 28);
+    p.autoDimSec = kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, Wh_GetIntValue(L"UI.AutoDimSec", p.autoDimSec))];
+    p.diagLog = Wh_GetIntValue(L"UI.DiagLog", p.diagLog) != 0 ? 1 : 0;
     std::lock_guard<std::mutex> lock(g_uiPrefsMx);
     g_uiPrefs = p;
     PublishUiPrefsLocked();
@@ -1059,6 +1191,15 @@ static void ApplyUiPrefs(const UiPrefs& p, bool persist) {
     g_uiPrefs.speedConnections = kSpeedConnOptions[OptionIndex(kSpeedConnOptions, 4, g_uiPrefs.speedConnections)];
     g_uiPrefs.monthlyCapGB = ClampInt(g_uiPrefs.monthlyCapGB, -1, 100000);
     g_uiPrefs.wWifiTip = g_uiPrefs.wWifiTip ? 1 : 0;
+    g_uiPrefs.pauseOnMetered = g_uiPrefs.pauseOnMetered ? 1 : 0;
+    g_uiPrefs.pauseOnBattery = g_uiPrefs.pauseOnBattery ? 1 : 0;
+    g_uiPrefs.notifyUpdates = g_uiPrefs.notifyUpdates ? 1 : 0;
+    g_uiPrefs.quietEnabled = g_uiPrefs.quietEnabled ? 1 : 0;
+    g_uiPrefs.quietStart = ClampInt(g_uiPrefs.quietStart, 0, 1439) / kQuietStepMin * kQuietStepMin;
+    g_uiPrefs.quietEnd = ClampInt(g_uiPrefs.quietEnd, 0, 1439) / kQuietStepMin * kQuietStepMin;
+    g_uiPrefs.billingDay = ClampInt(g_uiPrefs.billingDay, 1, 28);
+    g_uiPrefs.autoDimSec = kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, g_uiPrefs.autoDimSec)];
+    g_uiPrefs.diagLog = g_uiPrefs.diagLog ? 1 : 0;
     PublishUiPrefsLocked();
     if (!persist) return;
     Wh_SetIntValue(L"UI.TextScale", g_uiPrefs.textScale);
@@ -1079,6 +1220,15 @@ static void ApplyUiPrefs(const UiPrefs& p, bool persist) {
     Wh_SetIntValue(L"UI.MonthlyCapGB", g_uiPrefs.monthlyCapGB);
     Wh_SetStringValue(L"UI.CapRules", SerializeCapRules(g_uiPrefs.capRules).c_str());
     Wh_SetIntValue(L"UI.Widget.WifiTip", g_uiPrefs.wWifiTip);
+    Wh_SetIntValue(L"UI.PauseOnMetered", g_uiPrefs.pauseOnMetered);
+    Wh_SetIntValue(L"UI.PauseOnBattery", g_uiPrefs.pauseOnBattery);
+    Wh_SetIntValue(L"UI.NotifyUpdates", g_uiPrefs.notifyUpdates);
+    Wh_SetIntValue(L"UI.QuietEnabled", g_uiPrefs.quietEnabled);
+    Wh_SetIntValue(L"UI.QuietStart", g_uiPrefs.quietStart);
+    Wh_SetIntValue(L"UI.QuietEnd", g_uiPrefs.quietEnd);
+    Wh_SetIntValue(L"UI.BillingDay", g_uiPrefs.billingDay);
+    Wh_SetIntValue(L"UI.AutoDimSec", g_uiPrefs.autoDimSec);
+    Wh_SetIntValue(L"UI.DiagLog", g_uiPrefs.diagLog);
     WakeWorker();  // a changed refresh interval applies at the next worker wait
 }
 
@@ -1265,6 +1415,49 @@ static int RingSlot(int64_t key, int size) {
     return (int)r;
 }
 
+// v1.3.0: rolling backup of a data file (<file>.bak). The previous good file is copied aside at
+// most once an hour before a save replaces it; a damaged main file is restored from it on load.
+static bool DataFileBackupIsStale(const std::wstring& path, DWORD maxAgeSecs) {
+    WIN32_FILE_ATTRIBUTE_DATA bak{};
+    if (!GetFileAttributesExW((path + L".bak").c_str(), GetFileExInfoStandard, &bak)) return true;
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER a{}, b{};
+    a.LowPart = ft.dwLowDateTime; a.HighPart = ft.dwHighDateTime;
+    b.LowPart = bak.ftLastWriteTime.dwLowDateTime; b.HighPart = bak.ftLastWriteTime.dwHighDateTime;
+    if (a.QuadPart < b.QuadPart) return true;
+    return (a.QuadPart - b.QuadPart) / 10000000ULL >= maxAgeSecs;
+}
+
+static void BackupDataFileBeforeSave(const std::wstring& path) {
+    if (path.empty()) return;
+    if (!DataFileBackupIsStale(path, 3600)) return;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+}
+
+static bool RestoreDataFileFromBackup(const std::wstring& path) {
+    if (path.empty()) return false;
+    const std::wstring bak = path + L".bak";
+    if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const std::wstring tmp = path + L".restore.tmp";
+    if (!CopyFileW(bak.c_str(), tmp.c_str(), FALSE)) return false;
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Copies a data file into a backup folder (creating it) and returns false when there is nothing
+// to copy or the write fails.
+static bool CopyDataFileToFolder(const std::wstring& src, const std::wstring& folder) {
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const size_t slash = src.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? src : src.substr(slash + 1);
+    return CopyFileW(src.c_str(), (folder + L"\\" + name).c_str(), FALSE) != 0;
+}
+
 class HistoryStore {
    public:
     void Init() {
@@ -1278,15 +1471,41 @@ class HistoryStore {
         }
     }
 
-#ifdef TNM_STANDALONE
-    // Re-reads history.dat from disk (used after an explicit Windhawk history import).
+    // Re-reads history.dat from disk (used after an explicit import or backup restore).
     void ReloadFromDisk() {
         std::lock_guard<std::mutex> lock(m_mx);
         m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
         m_dirty = false;
         if (!m_path.empty()) LoadLocked();
     }
-#endif
+
+    std::wstring FilePath() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return m_path;
+    }
+    bool HasBackup() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return !m_path.empty() && GetFileAttributesW((m_path + L".bak").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    // Writes the live store to disk first so the backup is never older than the data, then copies
+    // the current history.dat over history.dat.bak. Returns true when the backup exists after.
+    bool BackupNow() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        SaveLocked();
+        if (GetFileAttributesW(m_path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        return CopyFileW(m_path.c_str(), (m_path + L".bak").c_str(), FALSE) != 0;
+    }
+    // Replaces history.dat with history.dat.bak and reloads it into memory.
+    bool RestoreBackup() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        if (!RestoreDataFileFromBackup(m_path)) return false;
+        m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+        m_dirty = false;
+        LoadLocked();
+        return true;
+    }
 
     void AddSample(int32_t day, int minuteOfDay, uint64_t down, uint64_t up) {
         if (down == 0 && up == 0) return;
@@ -1509,6 +1728,7 @@ class HistoryStore {
                   WriteAll(h, m_hourPeak.data(), sizeof(RingEntry) * m_hourPeak.size());
         CloseHandle(h);
         if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+        BackupDataFileBeforeSave(m_path);
         if (!MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(tmp.c_str());
             return false;
@@ -1540,16 +1760,17 @@ class HistoryStore {
         return true;
     }
 
-    void LoadLocked() {
-        HANDLE h = CreateFileW(m_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+    bool LoadFromFileLocked(const std::wstring& path) {
+        m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
         HistoryFileHeader header{};
         bool ok = ReadAll(h, &header, sizeof(header));
         if (!ok || memcmp(header.magic, "TNM1", 4) != 0 || header.version != 1 ||
             header.minuteSlots != kMinuteSlots || header.fiveSlots != kFiveMinSlots ||
             header.hourSlots != kHourSlots || header.daySlots != kDaySlots) {
             CloseHandle(h);
-            return;
+            return false;
         }
         ok = ReadAll(h, m_minute.data(), sizeof(RingEntry) * m_minute.size()) &&
              ReadAll(h, m_five.data(), sizeof(RingEntry) * m_five.size()) &&
@@ -1559,10 +1780,28 @@ class HistoryStore {
         // using the hourly average until new peaks are recorded.
         if (ok && header.reserved == 2) ok = ReadAll(h, m_hourPeak.data(), sizeof(RingEntry) * m_hourPeak.size());
         CloseHandle(h);
-        if (!ok) { m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {}; return; }
+        if (!ok) { m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {}; return false; }
         int32_t today = LocalDayNow();
         for (RingEntry& e : m_day) {
             if (e.key != INT64_MIN && (e.key > today + 2 || e.key < today - 4000)) e = RingEntry{};
+        }
+        return true;
+    }
+
+    void LoadLocked() {
+        if (LoadFromFileLocked(m_path)) return;
+        // v1.3.0: a missing, truncated or damaged history.dat falls back to the rolling backup
+        // and puts the restored file back in place so the next save carries on from it.
+        if (GetFileAttributesW((m_path + L".bak").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+            return;
+        }
+        if (LoadFromFileLocked(m_path + L".bak")) {
+            RestoreDataFileFromBackup(m_path);
+            Wh_Log(L"history.dat was damaged or missing; restored from history.dat.bak");
+            DiagLog(L"history.dat was damaged or missing; restored from history.dat.bak");
+        } else {
+            m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
         }
     }
 
@@ -1783,6 +2022,32 @@ static bool ReadWindowsUsage(int daysBack, std::vector<Flow>& outDays, std::vect
     return true;
 }
 
+// Network cost of the internet connection: true when Windows reports it as metered
+// (Fixed or Variable cost). known=false when WinRT is unavailable or reports Unknown.
+static bool ReadInternetMetered(bool* known) {
+    if (known) *known = false;
+    Api api;
+    if (!api.Init()) return false;
+    bool metered = false, ok = false;
+    void* profile = nullptr;
+    // INetworkInformationStatics slot 7 = GetInternetConnectionProfile; IConnectionProfile slot 9 = GetConnectionCost.
+    if (SUCCEEDED(Slot<FnGetIface>(api.statics, 7)(api.statics, &profile)) && profile) {
+        void* cost = nullptr;
+        if (SUCCEEDED(Slot<FnGetIface>(profile, 9)(profile, &cost)) && cost) {
+            int type = 0;  // IConnectionCost slot 6 = get_NetworkCostType (0 unknown, 1 unrestricted, 2 fixed, 3 variable)
+            if (SUCCEEDED(Slot<FnGetStatus>(cost, 6)(cost, &type))) {
+                if (type == 2 || type == 3) { metered = true; ok = true; }
+                else if (type == 1) { metered = false; ok = true; }
+            }
+            ReleaseObj(cost);
+        }
+        ReleaseObj(profile);
+    }
+    api.Shutdown();
+    if (known) *known = ok;
+    return metered;
+}
+
 }  // namespace usageimport
 
 // Number of days imported from the Windows usage history (shown as a note in the UI).
@@ -1884,15 +2149,38 @@ class AppUsageStore {
         }
     }
 
-#ifdef TNM_STANDALONE
-    // Re-reads app_history.dat from disk (used after an explicit Windhawk history import).
+    // Re-reads app_history.dat from disk (used after an explicit import or backup restore).
     void ReloadFromDisk() {
         std::lock_guard<std::mutex> lock(m_mx);
         m_apps.clear();
         m_dirty = false;
         if (!m_path.empty()) LoadLocked();
     }
-#endif
+
+    std::wstring FilePath() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return m_path;
+    }
+    bool HasBackup() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return !m_path.empty() && GetFileAttributesW((m_path + L".bak").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    bool BackupNow() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        SaveLocked();
+        if (GetFileAttributesW(m_path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        return CopyFileW(m_path.c_str(), (m_path + L".bak").c_str(), FALSE) != 0;
+    }
+    bool RestoreBackup() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        if (!RestoreDataFileFromBackup(m_path)) return false;
+        m_apps.clear();
+        m_dirty = false;
+        LoadLocked();
+        return true;
+    }
 
     void UpdateTick(const std::vector<AppLiveSnap>& snaps, int32_t day, int hourOfDay, bool recordHistory) {
         std::lock_guard<std::mutex> lock(m_mx);
@@ -2247,6 +2535,7 @@ class AppUsageStore {
         BOOL ok = WriteFile(h, buf.data(), (DWORD)buf.size(), &written, nullptr);
         CloseHandle(h);
         if (!ok || written != buf.size()) { DeleteFileW(tmp.c_str()); return false; }
+        BackupDataFileBeforeSave(m_path);
         if (!MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(tmp.c_str());
             return false;
@@ -2254,44 +2543,58 @@ class AppUsageStore {
         return true;
     }
 
-    void LoadLocked() {
-        HANDLE h = CreateFileW(m_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+    bool LoadFromFileLocked(const std::wstring& path) {
+        m_apps.clear();
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER sz{};
         if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 8 || sz.QuadPart > 64LL * 1024 * 1024) {
             CloseHandle(h);
-            return;
+            return false;
         }
         std::vector<BYTE> raw((size_t)sz.QuadPart);
         DWORD got = 0;
         BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &got, nullptr);
         CloseHandle(h);
-        if (!ok || got != raw.size() || memcmp(raw.data(), "TNA1", 4) != 0) return;
+        if (!ok || got != raw.size() || memcmp(raw.data(), "TNA1", 4) != 0) return false;
 
         const BYTE* p = raw.data() + 4;
         const BYTE* end = raw.data() + raw.size();
         uint32_t count = 0;
-        if (!ReadVal(p, end, count)) return;
+        if (!ReadVal(p, end, count)) { m_apps.clear(); return false; }
         for (uint32_t i = 0; i < count; i++) {
             AppEntry e;
             uint8_t svc = 0;
             uint32_t hc = 0, dc = 0;
             if (!ReadStr(p, end, e.key) || !ReadStr(p, end, e.displayName) ||
                 !ReadStr(p, end, e.subLabel) || !ReadStr(p, end, e.exePath) ||
-                !ReadVal(p, end, svc) || !ReadVal(p, end, hc)) return;
+                !ReadVal(p, end, svc) || !ReadVal(p, end, hc)) { m_apps.clear(); return false; }
             e.isService = svc != 0;
             for (uint32_t k = 0; k < hc; k++) {
                 int64_t hk = 0; Flow f{};
-                if (!ReadVal(p, end, hk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) return;
+                if (!ReadVal(p, end, hk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) { m_apps.clear(); return false; }
                 e.hours[hk] = f;
             }
-            if (!ReadVal(p, end, dc)) return;
+            if (!ReadVal(p, end, dc)) { m_apps.clear(); return false; }
             for (uint32_t k = 0; k < dc; k++) {
                 int32_t dk = 0; Flow f{};
-                if (!ReadVal(p, end, dk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) return;
+                if (!ReadVal(p, end, dk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) { m_apps.clear(); return false; }
                 e.days[dk] = f;
             }
             m_apps[e.key] = std::move(e);
+        }
+        return true;
+    }
+
+    void LoadLocked() {
+        if (LoadFromFileLocked(m_path)) return;
+        if (GetFileAttributesW((m_path + L".bak").c_str()) == INVALID_FILE_ATTRIBUTES) { m_apps.clear(); return; }
+        if (LoadFromFileLocked(m_path + L".bak")) {
+            RestoreDataFileFromBackup(m_path);
+            Wh_Log(L"app_history.dat was damaged or missing; restored from app_history.dat.bak");
+            DiagLog(L"app_history.dat was damaged or missing; restored from app_history.dat.bak");
+        } else {
+            m_apps.clear();
         }
     }
 
@@ -2303,6 +2606,175 @@ class AppUsageStore {
 
 static AppUsageStore g_appStore;
 
+// ===========================================================================
+// Data backups, archive import/export and diagnostics (v1.3.0)
+// ===========================================================================
+// Each store keeps a rolling history.dat.bak / app_history.dat.bak (see 07_history_store.inc)
+// and recovers from it automatically when the main file is damaged. This section adds:
+//   - "Back up data": copies both stores into a timestamped folder in Downloads next to a
+//     short README, so a backup survives reinstalling Windows or moving to another PC.
+//   - "Restore automatic backup": puts the newest .bak files back in place and reloads.
+//   - Import: validates history.dat / app_history.dat from a folder (a backup or a Windhawk /
+//     tray-app data folder) before replacing anything, then reloads both stores.
+//   - Windhawk <-> standalone exchange: the tray app writes both files to
+//     %LOCALAPPDATA%\TrayNetworkMeter\for-windhawk; the Windhawk mod imports them on request.
+//   - Diagnostics text for the clipboard.
+
+static bool UpdateEnsureDir(const std::wstring& path);      // 38_updater.inc
+static std::wstring UpdateCurrentVersion();                 // 38_updater.inc
+static std::wstring UpdateStatusText();                     // 38_updater.inc
+static std::wstring UpdateLastCheckedText();                // 38_updater.inc
+
+static std::wstring DataBackupStamp() {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%04d%02d%02d-%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    return buf;
+}
+
+static bool ExportDataArchive(std::wstring* outFolder, std::wstring* outName) {
+    PWSTR downloads = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, nullptr, &downloads)) || !downloads) {
+        if (downloads) CoTaskMemFree(downloads);
+        return false;
+    }
+    const std::wstring stamp = DataBackupStamp();
+    const std::wstring name = L"TrayNetworkMeter-backup-" + stamp;
+    const std::wstring folder = std::wstring(downloads) + L"\\" + name;
+    CoTaskMemFree(downloads);
+    if (!UpdateEnsureDir(folder)) return false;
+    bool any = false;
+    if (CopyDataFileToFolder(g_history.FilePath(), folder)) any = true;
+    if (CopyDataFileToFolder(g_appStore.FilePath(), folder)) any = true;
+    if (!any) return false;
+    const std::string readme =
+        "Tray Network Meter backup\r\n\r\n"
+        "history.dat      daily / monthly / per-minute usage history\r\n"
+        "app_history.dat  per-app and per-service usage history\r\n\r\n"
+        "To restore: open Tray Network Meter > Settings > History & backup > Import history or backup...\r\n"
+        "(Windhawk mod: use Settings > History & backup > Import from the tray app or import a backup folder).\r\n";
+    HANDLE h = CreateFileW((folder + L"\\README.txt").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD wrote = 0;
+        WriteFile(h, readme.data(), (DWORD)readme.size(), &wrote, nullptr);
+        CloseHandle(h);
+    }
+    if (outFolder) *outFolder = folder;
+    if (outName) *outName = name;
+    return true;
+}
+
+static bool HasAnyDataBackup() { return g_history.HasBackup() || g_appStore.HasBackup(); }
+
+// Restores whichever .bak files exist and reloads both stores into memory.
+static bool RestoreDataBackupAll() {
+    bool ok = false;
+    if (g_history.HasBackup() && g_history.RestoreBackup()) ok = true;
+    if (g_appStore.HasBackup() && g_appStore.RestoreBackup()) ok = true;
+    return ok;
+}
+
+// ---- validated file import --------------------------------------------------
+static bool ReadHeadBytes(const std::wstring& path, BYTE* buf, DWORD n) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, buf, n, &got, nullptr);
+    CloseHandle(h);
+    return ok && got == n;
+}
+
+static bool LooksLikeHistoryFile(const std::wstring& path) {
+    HistoryFileHeader hdr{};
+    if (!ReadHeadBytes(path, (BYTE*)&hdr, sizeof(hdr))) return false;
+    return memcmp(hdr.magic, "TNM1", 4) == 0 && hdr.version == 1 && hdr.minuteSlots == kMinuteSlots &&
+           hdr.fiveSlots == kFiveMinSlots && hdr.hourSlots == kHourSlots && hdr.daySlots == kDaySlots;
+}
+
+static bool LooksLikeAppHistoryFile(const std::wstring& path) {
+    BYTE head[4] = {};
+    if (!ReadHeadBytes(path, head, 4)) return false;
+    if (memcmp(head, "TNA1", 4) != 0) return false;
+    WIN32_FILE_ATTRIBUTE_DATA fa{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return false;
+    const uint64_t sz = ((uint64_t)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    return sz > 8 && sz <= 64ULL * 1024 * 1024;
+}
+
+static bool ReplaceDataFile(const std::wstring& src, const std::wstring& dst) {
+    if (src.empty() || dst.empty()) return false;
+    const std::wstring tmp = dst + L".import.tmp";
+    if (!CopyFileW(src.c_str(), tmp.c_str(), FALSE)) return false;
+    if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Imports history.dat / app_history.dat from srcDir. Returns 0 = nothing valid found,
+// 1 = history.dat imported, 2 = app_history.dat imported, 3 = both. The stores are reloaded.
+static int ImportHistoryFromFolder(const std::wstring& srcDirIn) {
+    if (srcDirIn.empty()) return 0;
+    std::wstring dir = srcDirIn;
+    while (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    if (dir.empty()) return 0;
+    int done = 0;
+    const std::wstring srcHist = dir + L"\\history.dat", srcApps = dir + L"\\app_history.dat";
+    if (LooksLikeHistoryFile(srcHist) && ReplaceDataFile(srcHist, g_history.FilePath())) {
+        g_history.ReloadFromDisk();
+        done |= 1;
+    }
+    if (LooksLikeAppHistoryFile(srcApps) && ReplaceDataFile(srcApps, g_appStore.FilePath())) {
+        g_appStore.ReloadFromDisk();
+        done |= 2;
+    }
+    return done;
+}
+
+static bool FindFileInDir(const std::wstring& dir, const wchar_t* name, std::wstring* out) {
+    const std::wstring p = dir + L"\\" + name;
+    if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    if (out) *out = p;
+    return true;
+}
+
+// First folder among the candidates that holds a readable history.dat or app_history.dat.
+static std::wstring FindHistoryFolder(const std::vector<std::wstring>& candidates) {
+    for (const std::wstring& dir : candidates) {
+        if (dir.empty()) continue;
+        std::wstring p;
+        if (FindFileInDir(dir, L"history.dat", &p) || FindFileInDir(dir, L"app_history.dat", &p)) return dir;
+    }
+    return L"";
+}
+
+// ---- Windhawk <-> standalone exchange ---------------------------------------
+static std::wstring LocalAppDataDir() {
+    wchar_t local[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
+    return (n > 0 && n < MAX_PATH) ? std::wstring(local, n) : std::wstring();
+}
+
+// Where the tray app stages its data for the Windhawk mod, and where the mod looks for it.
+static std::wstring WindhawkExchangeDir() {
+    const std::wstring local = LocalAppDataDir();
+    return local.empty() ? std::wstring() : local + L"\\TrayNetworkMeter\\for-windhawk";
+}
+
+#ifdef TNM_STANDALONE
+// Standalone: copies both stores into the exchange folder for the Windhawk mod to import.
+static int SendHistoryToWindhawkStaging(std::wstring* outDir) {
+    const std::wstring dir = WindhawkExchangeDir();
+    if (dir.empty() || !UpdateEnsureDir(dir)) return 0;
+    int done = 0;
+    if (CopyDataFileToFolder(g_history.FilePath(), dir)) done |= 1;
+    if (CopyDataFileToFolder(g_appStore.FilePath(), dir)) done |= 2;
+    if (outDir) *outDir = dir;
+    return done;
+}
+#endif  // TNM_STANDALONE
 // ===========================================================================
 // Network worker, ETW per-app tracker, service & socket resolver
 // ===========================================================================
@@ -3602,6 +4074,7 @@ static void NetworkWorkerThread() {
     uint64_t spikeMinuteBytes = 0, spikeTopBytes = 0;
     std::wstring spikeTopName;
     std::unordered_map<std::wstring, uint64_t> spikeAppBytes;
+    ULONGLONG lastEnvProbe = 0;   // metered / battery probe cadence
     TunnelMeter tunnel;
     EtwSession etw;
     AppResolver resolver;
@@ -3672,6 +4145,27 @@ static void NetworkWorkerThread() {
         GetLocalTime(&stNow);
         int32_t dayNow = LocalDayFromSystemTime(stNow);
 
+        // v1.3.0: metered / battery awareness. Probed every 10 s; while a chosen condition holds
+        // (metered connection and/or battery power), tracking pauses exactly like the manual
+        // pause: nothing new is stored and the pill shows the paused state.
+        if (now - lastEnvProbe >= 10000) {
+            lastEnvProbe = now;
+            SYSTEM_POWER_STATUS ps{};
+            bool onBattery = false;
+            if (GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0 && ps.BatteryFlag != 128) onBattery = true;
+            g_onBatteryA.store(onBattery);
+            bool known = false;
+            const bool metered = usageimport::ReadInternetMetered(&known);
+            if (known) g_meteredConnA.store(metered);
+        }
+        const UiPrefs envPrefs = GetUiPrefs();
+        const bool envMetered = envPrefs.pauseOnMetered && g_meteredConnA.load();
+        const bool envBattery = envPrefs.pauseOnBattery && g_onBatteryA.load();
+        const int envReason = (envMetered ? 1 : 0) | (envBattery ? 2 : 0);
+        if (g_envPauseReasonA.exchange(envReason) != envReason)
+            DiagLog(L"tracking %ls (metered=%d battery=%d)", envReason ? L"auto-paused" : L"auto-resumed", envMetered ? 1 : 0, envBattery ? 1 : 0);
+        const bool pausedNow = g_paused.load() || envMetered || envBattery;
+
         if (ok) {
             uint64_t dIn = 0, dOut = 0;
             bool anyDead = false;
@@ -3686,7 +4180,7 @@ static void NetworkWorkerThread() {
                     uint64_t dou = p.outOctets >= st.prevOut ? p.outOctets - st.prevOut : 0;
                     dIn += di; dOut += dou;
                     if (di || dou) rawActivity = true;
-                    if (!g_paused.load() && elapsed >= 100 && (di || dou)) AdapterUsageAdd(p.alias, dayNow, di + dou);
+                    if (!pausedNow && elapsed >= 100 && (di || dou)) AdapterUsageAdd(p.alias, dayNow, di + dou);
                     const bool pdaNet = LooksLikePdaNet(p.alias, p.description);
                     if (di || dou) st.quiet = 0;
                     else if (pdaNet) st.quiet = std::min(st.quiet + 1, 1000);
@@ -3716,7 +4210,7 @@ static void NetworkWorkerThread() {
                     downBps = bps;
                     rawBytes = total;
                     if (total) rawActivity = true;
-                    if (!g_paused.load() && total) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, total, 0);
+                    if (!pausedNow && total) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, total, 0);
                 }
             } else if (tunnelMode) {
                 combined = true;
@@ -3724,7 +4218,7 @@ static void NetworkWorkerThread() {
                 downBps = (double)dIn * 1000.0 / (double)elapsed;
                 upBps = (double)dOut * 1000.0 / (double)elapsed;
                 rawBytes = dIn + dOut;
-                if (!g_paused.load() && (dIn || dOut)) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, dIn, dOut);
+                if (!pausedNow && (dIn || dOut)) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, dIn, dOut);
             }
             prevTick = now;
             std::lock_guard<std::mutex> lock(g_netInfoMx);
@@ -3751,12 +4245,11 @@ static void NetworkWorkerThread() {
         // Per-app & service update (ETW byte deltas + live sockets)
         std::unordered_map<DWORD, Flow> pidBytes;
         if (g_etwActive.load()) etw.Drain(pidBytes);
-        std::vector<AppLiveSnap> appSnaps = resolver.ResolveTick(pidBytes, elapsed, g_paused.load());
-        g_appStore.UpdateTick(appSnaps, dayNow, stNow.wHour, !g_paused.load() && g_etwActive.load());
+        std::vector<AppLiveSnap> appSnaps = resolver.ResolveTick(pidBytes, elapsed, pausedNow);
+        g_appStore.UpdateTick(appSnaps, dayNow, stNow.wHour, !pausedNow && g_etwActive.load());
 
         // Pausing freezes the display: the last measured speeds and graph samples stay as they
         // were (nothing new is stored while paused) instead of being zeroed out.
-        const bool pausedNow = g_paused.load();
         // Per-hour peak rate for the 24-hour graph, from the same real tick bytes as the sample
         // above (taken before the noise floor so a burst is kept at its true speed).
         if (ok && !pausedNow && (downBps > 0.0 || upBps > 0.0))
@@ -3774,7 +4267,7 @@ static void NetworkWorkerThread() {
             PushSparkSample(downBps, upBps);
             PushThroughputTick(downBps, upBps, elapsed, appSnaps);
         }
-        FoldMinuteApps((int64_t)dayNow * 1440 + stNow.wHour * 60 + stNow.wMinute, appSnaps, !g_paused.load() && g_etwActive.load());
+        FoldMinuteApps((int64_t)dayNow * 1440 + stNow.wHour * 60 + stNow.wMinute, appSnaps, !pausedNow && g_etwActive.load());
 
         // Round 11: big-transfer toast. Real tick bytes are summed per local minute; when that
         // minute ends at/over the chosen size, one message names the app that used the most.
@@ -3790,7 +4283,7 @@ static void NetworkWorkerThread() {
                 spikeMinuteKey = minuteKey;
                 spikeMinuteBytes = 0; spikeTopBytes = 0; spikeTopName.clear(); spikeAppBytes.clear();
             }
-            if (ok && !g_paused.load() && rawBytes) {
+            if (ok && !pausedNow && rawBytes) {
                 spikeMinuteBytes += rawBytes;
                 for (const AppLiveSnap& a : appSnaps) {
                     const uint64_t ab = a.deltaDown + a.deltaUp;
@@ -3802,7 +4295,7 @@ static void NetworkWorkerThread() {
         }
 
         // Remember when traffic last moved (used by the pill animation pacing).
-        if (ok && !g_paused.load() && rawActivity) g_widgetLastTrafficTick.store(now);
+        if (ok && !pausedNow && rawActivity) g_widgetLastTrafficTick.store(now);
         if (g_widgetStartTick.load() == 0) g_widgetStartTick.store(now);
 
         if (now - lastResSample >= 5000) { SampleModResources(); lastResSample = now; }
@@ -3914,6 +4407,102 @@ static void NetworkWorkerThread() {
     g_combined.store(false);
 }
 
+// ===========================================================================
+// Diagnostics summary (v1.3.0)
+// ===========================================================================
+// Builds the clipboard summary for Settings > Diagnostics > Copy diagnostics: version, OS,
+// tracking state, metered/battery auto-pause, data file status, blocked adapters and the
+// tail of diagnostics.log. Lives after the network worker so it can read the live atomics.
+
+static std::wstring UpdateStatusText();                     // 38_updater.inc
+static std::wstring UpdateLastCheckedText();                // 38_updater.inc
+// ---- diagnostics -------------------------------------------------------------
+static std::string ReadFileTailUtf8(const std::wstring& path, DWORD maxBytes) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return "";
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return ""; }
+    const LONGLONG start = sz.QuadPart > (LONGLONG)maxBytes ? sz.QuadPart - (LONGLONG)maxBytes : 0;
+    LARGE_INTEGER li{}; li.QuadPart = start;
+    SetFilePointerEx(h, li, nullptr, FILE_BEGIN);
+    const DWORD want = (DWORD)(sz.QuadPart - start);
+    std::string out((size_t)want, '\0');
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, out.data(), want, &got, nullptr);
+    CloseHandle(h);
+    if (!ok) return "";
+    out.resize((size_t)got);
+    return out;
+}
+
+static std::wstring BuildDiagnosticsText() {
+    std::wstring t;
+    t += L"Tray Network Meter " + UpdateCurrentVersion();
+#ifdef TNM_STANDALONE
+    t += L" (standalone)\r\n";
+#else
+    t += L" (Windhawk mod)\r\n";
+#endif
+    t += L"Windows ";
+    {
+        using RtlGetVersionFn = LONG(WINAPI*)(PRTL_OSVERSIONINFOW);
+        RTL_OSVERSIONINFOW rv{};
+        rv.dwOSVersionInfoSize = sizeof(rv);
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        RtlGetVersionFn fn = nt ? (RtlGetVersionFn)(void*)GetProcAddress(nt, "RtlGetVersion") : nullptr;
+        if (fn && fn(&rv) == 0) t += std::to_wstring(rv.dwMajorVersion) + L"." + std::to_wstring(rv.dwMinorVersion) + L" build " + std::to_wstring(rv.dwBuildNumber);
+        else t += L"unknown build";
+        t += L"\r\n";
+    }
+    Settings set = GetSettings();
+    const bool paused = g_paused.load();
+    const int reason = g_envPauseReasonA.load();
+    t += L"Tracking: " + std::wstring(paused ? L"paused" : L"active");
+    if (reason & 1) t += L" (metered connection)";
+    if (reason & 2) t += L" (on battery)";
+    t += L"\r\n";
+    t += L"Metered connection: " + std::wstring(g_meteredConnA.load() ? L"yes" : L"no") + L"  \u00B7  On battery: " +
+         std::wstring(g_onBatteryA.load() ? L"yes" : L"no") + L"\r\n";
+    t += L"Connected: " + std::wstring(g_connected.load() ? L"yes" : L"no") +
+         L"  \u00B7  Down " + FormatSpeed(g_downSpeed.load(), set, false) + L"  \u00B7  Up " +
+         FormatSpeed(g_upSpeed.load(), set, false) + L"\r\n";
+    if (reason & 1 || reason & 2) {
+        const wchar_t* why = (reason & 1) && (reason & 2) ? L"paused because the connection is metered and the PC is on battery"
+                              : ((reason & 1) ? L"paused because the connection is metered" : L"paused because the PC is on battery");
+        t += L"Auto-pause: "; t += why; t += L"\r\n";
+    }
+    t += L"Quiet hours: " + std::wstring(QuietHoursActiveNow() ? L"active now" : L"inactive") + L"\r\n";
+    t += L"Update status: " + UpdateStatusText() + L"  \u00B7  " + UpdateLastCheckedText() + L"\r\n";
+    std::wstring histPath = g_history.FilePath(), appsPath = g_appStore.FilePath();
+    t += L"History file: " + (histPath.empty() ? std::wstring(L"(none)") : histPath) +
+         L"  \u00B7  backup " + (g_history.HasBackup() ? L"yes" : L"no") + L"\r\n";
+    t += L"App history: " + (appsPath.empty() ? std::wstring(L"(none)") : appsPath) +
+         L"  \u00B7  backup " + (g_appStore.HasBackup() ? L"yes" : L"no") + L"\r\n";
+    const std::vector<std::wstring> blocked = ListBlockedAdapters();
+    if (!blocked.empty()) {
+        t += L"Blocked adapters: ";
+        for (size_t i = 0; i < blocked.size(); i++) { if (i) t += L", "; t += blocked[i]; }
+        t += L"\r\n";
+    }
+    t += L"Diagnostics log: " + std::wstring(g_diagLogA.load() ? L"on" : L"off") + L"\r\n";
+    if (!histPath.empty()) {
+        const size_t slash = histPath.find_last_of(L"\\/");
+        const std::wstring dir = slash == std::wstring::npos ? std::wstring() : histPath.substr(0, slash);
+        const std::string tail = ReadFileTailUtf8(dir + L"\\diagnostics.log", 6000);
+        if (!tail.empty()) {
+            t += L"\r\n--- diagnostics.log (tail) ---\r\n";
+            const int wn = MultiByteToWideChar(CP_UTF8, 0, tail.data(), (int)tail.size(), nullptr, 0);
+            if (wn > 0) {
+                std::wstring w((size_t)wn, L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, tail.data(), (int)tail.size(), w.data(), wn);
+                t += w;
+            }
+        } else {
+            t += L"\r\n(no diagnostics.log yet; turn on Settings > Diagnostics > Diagnostics log to record events)\r\n";
+        }
+    }
+    return t;
+}
 // ===========================================================================
 // Theme: Pitch Black & Coffee White
 // ===========================================================================
@@ -4861,7 +5450,7 @@ static WidgetView BuildWidgetView(const Settings& s, WidgetKind kind, double sca
     bool showDown = s.showDownload, showUp = s.showUpload;
     if (!showDown && !showUp) showDown = showUp = true;
     LiveInfo live = GetLiveInfo();
-    const bool paused = g_paused.load();
+    const bool paused = g_paused.load() || g_envPauseReasonA.load() != 0;
     const ULONGLONG now = GetTickCount64();
 
     // Fixed-width speed field: reserve room for the widest number and the widest unit label
@@ -5081,6 +5670,16 @@ static bool g_widgetDblReset = false;        // double-click already reset place
 static float g_widgetHoverAnim = 0.0f;
 static float g_widgetPressAnim = 0.0f;
 static ULONGLONG g_widgetAnimTick = 0;
+// v1.3.0 auto-dim: 0 = full brightness, 1 = dimmed while the pill is idle (no traffic, no hover).
+static float g_widgetDimAnim = 0.0f;
+static bool g_widgetDimTarget = false;
+static ULONGLONG g_widgetLastHoverTick = 0;
+static bool g_widgetDragging = false;
+// Drag-to-place: cursor movement while the button is held moves the pill; the offset is committed
+// to LiveOffsetX/Y (pixels) when the button is released.
+static int g_dragStartPx = 0, g_dragStartPy = 0, g_dragOffsetX = 0, g_dragOffsetY = 0;
+static int g_dragBaseOffX = 0, g_dragBaseOffY = 0;
+// Pointer events of the pill that are currently held (hover or drag), shared with placement.
 
 // True while the pill changes on its own (spinner, progress slide, result flash, traffic
 // pulse), so the fast repaint timer runs only for as long as one of those is on screen.
@@ -5135,13 +5734,13 @@ static void DrawWidgetGlyph(Graphics& g, REAL cx, REAL cy, REAL size, int state,
 // UpdateLayeredWindow). Animated states never take the skip path.
 struct WidgetPaintKey {
     int w = 0, h = 0, kind = -1, flags = 0;
-    uint64_t scaleBits = 0, downBits = 0, upBits = 0, hoverBits = 0, pressBits = 0;
+    uint64_t scaleBits = 0, downBits = 0, upBits = 0, hoverBits = 0, pressBits = 0, dimBits = 0;
     uint64_t settingsHash = 0, paletteHash = 0, sparkHash = 0, familyHash = 0;
     bool operator==(const WidgetPaintKey& o) const {
         return w == o.w && h == o.h && kind == o.kind && flags == o.flags && scaleBits == o.scaleBits &&
                downBits == o.downBits && upBits == o.upBits && hoverBits == o.hoverBits &&
-               pressBits == o.pressBits && settingsHash == o.settingsHash && paletteHash == o.paletteHash &&
-               sparkHash == o.sparkHash && familyHash == o.familyHash;
+               pressBits == o.pressBits && dimBits == o.dimBits && settingsHash == o.settingsHash &&
+               paletteHash == o.paletteHash && sparkHash == o.sparkHash && familyHash == o.familyHash;
     }
 };
 static WidgetPaintKey g_widgetPaintKey;
@@ -5182,11 +5781,12 @@ static WidgetPaintKey MakeWidgetPaintKey(int w, int h, const Settings& s, const 
     memcpy(&k.scaleBits, &scale, sizeof(k.scaleBits));
     k.downBits = WidgetHashDouble(0, live.downBps);
     k.upBits = WidgetHashDouble(0, live.upBps);
-    float hover = g_widgetHoverAnim, press = g_widgetPressAnim;
-    uint32_t hb = 0, pb = 0;
+    float hover = g_widgetHoverAnim, press = g_widgetPressAnim, dim = g_widgetDimAnim;
+    uint32_t hb = 0, pb = 0, db = 0;
     memcpy(&hb, &hover, sizeof(hb));
     memcpy(&pb, &press, sizeof(pb));
-    k.hoverBits = hb; k.pressBits = pb;
+    memcpy(&db, &dim, sizeof(db));
+    k.hoverBits = hb; k.pressBits = pb; k.dimBits = db;
     uint64_t sh = 14695981039346656037ULL;
     const uint64_t ints[] = {(uint64_t)s.theme, (uint64_t)s.layout, (uint64_t)s.kind, s.showDownload ? 1u : 0u,
                              s.showUpload ? 1u : 0u, (uint64_t)s.speedUnit, s.binaryUnits ? 1u : 0u,
@@ -5225,7 +5825,7 @@ static void PaintWidget(HWND hwnd) {
     const std::wstring family = EffectiveFontFamily(s);
     const std::wstring display = EffectiveDisplayFamily(s);
     REAL px = (REAL)(s.fontSize * scale);
-    bool paused = g_paused.load();
+    bool paused = g_paused.load() || g_envPauseReasonA.load() != 0;
     LiveInfo live = GetLiveInfo();
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG animNow = now;
@@ -5441,7 +6041,8 @@ static void PaintWidget(HWND hwnd) {
         HGDIOBJ old = SelectObject(memDC, hbmp);
         RECT wr{}; GetWindowRect(hwnd, &wr);
         POINT dst{wr.left, wr.top}, src{0, 0}; SIZE size{w, h};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        const BYTE dimAlpha = (BYTE)lround(255.0f * (1.0f - 0.58f * ClampFloat(g_widgetDimAnim, 0.0f, 1.0f)));
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, dimAlpha, AC_SRC_ALPHA};
         // The widget is either an embedded child of the taskbar (SetParent) or a topmost
         // overlay. Pass the position explicitly only in overlay mode: for a child window the
         // position is relative to the taskbar's client area and is managed by RepositionWidget.
@@ -5784,7 +6385,8 @@ static bool ComputeWidgetPosition(HWND hwnd, int* outX, int* outY, int* outW, in
     double scale = GetScaleForWindow(tb.taskbar);
     const RECT& tbr = tb.rect, &tr = tb.trayRect;
     const bool horizontal = tb.edge == TaskbarEdge::Bottom || tb.edge == TaskbarEdge::Top;
-    const int gap = (int)lround(s.gap * scale), ox = (int)lround(s.offsetX * scale), oy = (int)lround(s.offsetY * scale);
+    const int gap = (int)lround(s.gap * scale), ox = (int)lround(s.offsetX * scale) + g_dragOffsetX,
+              oy = (int)lround(s.offsetY * scale) + g_dragOffsetY;
     int allowedLeft = (int)tbr.left + (int)lround(2 * scale);
     if (tb.rebar && tb.rebarRect.right > tb.rebarRect.left) allowedLeft = std::max(allowedLeft, (int)tb.rebarRect.right + (int)lround(4 * scale));
     if (tb.start && tb.startRect.right > tb.startRect.left && tb.startRect.right < tr.left) allowedLeft = std::max(allowedLeft, (int)tb.startRect.right + (int)lround(4 * scale));
@@ -6079,10 +6681,18 @@ static void TogglePausedTracking(HWND hwnd) {
 #define IDM_TNM_SETTINGS 233
 #define IDM_TNM_EXIT 234
 #endif
+#define IDM_RESTORE_NET 241
+#define IDM_SHORTCUTS 242
+#define IDM_WHATS_USING 243
 #define IDM_HIDE 240
 #define IDM_SRC_AUTO 250
 #define IDM_SRC_ALL 251
 #define IDM_SRC_ADAPTER_BASE 1000
+
+// Defined in later sections (29_settings_actions.inc / 31_notifications.inc).
+static void RestoreBlockedAdaptersAsync(HWND hwnd);
+static void OpenShortcutsOverlay();
+static void OpenWhatsUsingBandwidth();
 
 static std::vector<AdapterPick> g_menuAdapters;
 static std::atomic<bool> g_inModalDialog{false};
@@ -6121,6 +6731,9 @@ static void HandleMenuCommand(HWND hwnd, UINT command) {
         case IDM_SRC_AUTO: SetAdapterSelection(AdapterMode::Auto, L""); break;
         case IDM_SRC_ALL: SetAdapterSelection(AdapterMode::All, L""); break;
         case IDM_PAUSE: TogglePausedTracking(hwnd); break;
+        case IDM_WHATS_USING: OpenWhatsUsingBandwidth(); break;
+        case IDM_SHORTCUTS: OpenShortcutsOverlay(); break;
+        case IDM_RESTORE_NET: RestoreBlockedAdaptersAsync(g_hPopup.load()); break;
         case IDM_RESET_PLACEMENT:
             ResetPopupPlacement();
             if (hwnd) { RepositionWidget(hwnd); PaintWidget(hwnd); }
@@ -6179,6 +6792,8 @@ static void ShowContextMenu(HWND hwnd) {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING | (g_paused.load() ? MF_CHECKED : 0), IDM_PAUSE, g_paused.load() ? L"Resume tracking" : L"Pause tracking");
+    AppendMenuW(menu, MF_STRING, IDM_WHATS_USING, L"What's using bandwidth?");
+    if (!ListBlockedAdapters().empty()) AppendMenuW(menu, MF_STRING, IDM_RESTORE_NET, L"Restore internet connection");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     for (int k = 0; k < kWidgetKindCount; k++) {
         AppendMenuW(menu, MF_STRING, (UINT)(IDM_KIND_BASE + k), KindName((WidgetKind)k));
@@ -6209,6 +6824,7 @@ static void ShowContextMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, IDM_RESET_ALL, L"Reset all history...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_NET_SETTINGS, L"Open Network Settings");
+    AppendMenuW(menu, MF_STRING, IDM_SHORTCUTS, L"Keyboard shortcuts\tF1");
 #ifndef TNM_STANDALONE
     AppendMenuW(menu, MF_STRING, IDM_WH_SETTINGS, L"Windhawk Settings");
 #else
@@ -6253,6 +6869,7 @@ struct SpeedResult {
     bool canceled = false;
     uint64_t whenUnix = 0;
     double downMbps = 0.0, upMbps = 0.0, latencyMs = 0.0, jitterMs = 0.0;
+    double loadedMs = 0.0;   // ping measured while the download was saturating the link (0 = not measured)
     double downMB = 0.0, upMB = 0.0, seconds = 0.0;
     int connections = 4;
     std::wstring id;  // tester id (one of kSpeedSources); empty for results saved by older builds
@@ -6425,12 +7042,13 @@ static std::wstring SpeedCleanId(const std::wstring& s) {
     return o;
 }
 
-// Version 2 appends the tester id ("...;canceled;id"); version 1 (older saved values) still parses.
+// Version 2 appends the tester id ("...;canceled;id") and, since v1.3.0, the loaded latency
+// ("...;id;loadedMs"); version 1 and earlier v2 values without the loaded field still parse.
 static std::wstring SerializeSpeedResult(const SpeedResult& r) {
     wchar_t buf[384];
-    swprintf(buf, 384, L"2;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%ls", r.downMbps, r.upMbps, r.latencyMs, r.jitterMs,
+    swprintf(buf, 384, L"2;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%ls;%.2f", r.downMbps, r.upMbps, r.latencyMs, r.jitterMs,
              r.downMB, r.upMB, r.seconds, (unsigned long long)r.whenUnix, ClampInt(r.connections, 1, 8), r.canceled ? 1 : 0,
-             SpeedCleanId(r.id).c_str());
+             SpeedCleanId(r.id).c_str(), std::max(0.0, r.loadedMs));
     return buf;
 }
 
@@ -6454,6 +7072,7 @@ static bool ParseSpeedResult(const std::wstring& text, SpeedResult& out) {
     r.connections = ClampInt((int)wcstol(f[9].c_str(), nullptr, 10), 1, 8);
     r.canceled = wcstol(f[10].c_str(), nullptr, 10) != 0;
     if (ver == 2 && f.size() >= 12) r.id = SpeedCleanId(f[11]);
+    if (f.size() >= 13) r.loadedMs = std::max(0.0, wcstod(f[12].c_str(), nullptr));
     out = r;
     return true;
 }
@@ -6680,15 +7299,15 @@ static void SpeedSweepPlan(uint64_t nowUnix, std::vector<int>& toRun, int& skipp
 }
 
 // One line per measured tester:
-// id;downMbps;upMbps;latencyMs;jitterMs;downMB;upMB;seconds;whenUnix;connections;canceled
+// id;downMbps;upMbps;latencyMs;jitterMs;downMB;upMB;seconds;whenUnix;connections;canceled[;loadedMs]
 static std::wstring SerializeTesterResults(const std::vector<SpeedResult>& v) {
     std::wstring out;
     for (const SpeedResult& r : v) {
         if (!r.valid || r.id.empty()) continue;
         wchar_t buf[320];
-        swprintf(buf, 320, L"%ls;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d\n", r.id.c_str(), r.downMbps, r.upMbps, r.latencyMs,
+        swprintf(buf, 320, L"%ls;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%.2f\n", r.id.c_str(), r.downMbps, r.upMbps, r.latencyMs,
                  r.jitterMs, r.downMB, r.upMB, r.seconds, (unsigned long long)r.whenUnix, ClampInt(r.connections, 1, 8),
-                 r.canceled ? 1 : 0);
+                 r.canceled ? 1 : 0, std::max(0.0, r.loadedMs));
         out += buf;
     }
     return out;
@@ -6712,6 +7331,7 @@ static bool ParseTesterResultLine(const std::wstring& line, SpeedResult& out) {
     r.whenUnix = (uint64_t)when;
     r.connections = ClampInt((int)wcstol(f[9].c_str(), nullptr, 10), 1, 8);
     r.canceled = wcstol(f[10].c_str(), nullptr, 10) != 0;
+    if (f.size() >= 12) r.loadedMs = std::max(0.0, wcstod(f[11].c_str(), nullptr));
     r.valid = true;
     out = r;
     return true;
@@ -7335,6 +7955,28 @@ static bool SpeedRunTester(int srcIdx, SpeedResult& res, std::wstring& failNote,
     g_speedPhaseStart.store(dWarmEndTick);
     g_speedPhase.store(SPEED_DOWNLOAD);
     const std::wstring downPath = SpeedDownloadPath(src);
+    // Loaded latency (v1.3.0): a few small probes beside the download workers, started once the
+    // warm-up is over, show how much the round trip grows while the link is saturated.
+    std::atomic<bool> stopProbes{false};
+    double loadedMs = 0.0;
+    std::thread loadedProbe;
+    loadedProbe = std::thread([&]() {
+        const uint64_t startAt = dWarmEndTick + 500;
+        while (!stopProbes.load() && !g_speedCancel.load() && rateUntil.load() == 0 && GetTickCount64() < startAt) Sleep(20);
+        std::vector<double> loadedSamples;
+        for (int attempt = 0; attempt < 6 && (int)loadedSamples.size() < 3 && !stopProbes.load() && !g_speedCancel.load() && rateUntil.load() == 0; attempt++) {
+            if (GetTickCount64() >= dEndTick) break;
+            double lms = 0.0;
+            if (SpeedProbeOnce(connect, latPath.c_str(), rangeOne, false, lms, &rateUntil)) loadedSamples.push_back(lms);
+        }
+        if (!loadedSamples.empty()) {
+            double mean = 0.0, jit = 0.0;
+            SpeedLatencyStats(loadedSamples, mean, jit);
+            loadedMs = mean;
+            std::lock_guard<std::mutex> lock(g_speedMx);
+            g_speedLive.loadedMs = mean;
+        }
+    });
     {
         const uint64_t cap = (uint64_t)kSpeedDownCapBytes;
         std::vector<std::thread> workers;
@@ -7345,6 +7987,9 @@ static bool SpeedRunTester(int srcIdx, SpeedResult& res, std::wstring& failNote,
             });
         for (std::thread& t : workers) t.join();
     }
+    stopProbes.store(true);
+    if (loadedProbe.joinable()) loadedProbe.join();
+    res.loadedMs = loadedMs;
     if (g_speedCancel.load()) return done(false);
     if (rateUntil.load() != 0) { rateLimited(); return done(false); }
     const uint64_t dBytes = downBytes.load();
@@ -7640,7 +8285,8 @@ enum HitId {
     HIT_MONTHLY_PREV = 59, HIT_MONTHLY_NEXT = 60,  // month navigator on Monthly > Top Apps
     HIT_SPEED_SUB_2 = 61, HIT_SPEED_HIST_CLEAR = 62,  // "History" view and its Clear button
     HIT_APP_TREND_7 = 64, HIT_APP_TREND_30 = 65,  // inspector trend range: last 7 / last 30 days
-    HIT_COUNT = 66
+    HIT_SPEED_SHARE = 66,                         // v1.3.0: Copy result button on the Speed tab
+    HIT_COUNT = 67
 };
 
 struct AnimState {
@@ -7775,6 +8421,8 @@ static int AppLimitIndex(int limit) {
 }
 static std::wstring g_selectedAppKey;
 static bool g_showSettings = false;   // Settings page replaces the tab content while true
+static bool g_showShortcuts = false;  // v1.3.0: F1 shortcut sheet overlay
+static bool g_showWelcome = false;    // v1.3.0: first-run welcome card overlay
 static int g_setEdit = -1;            // -1 none, -2 search box, otherwise an edit field code
 static std::wstring g_setEditBuf;     // text being typed in the focused field
 static std::wstring g_setSearch;      // settings search query
@@ -7970,7 +8618,7 @@ struct PopupLayout {
     std::vector<AppRowView> monthlyApps;
 
     // Speed test: headline cards, control row, and one scrollable card with tester + region rows
-    RectF speedStats[3], speedCard, speedView, speedRunBtn, speedAllBtn, speedPingBtn, speedConnOuter, speedConnL, speedConnR;
+    RectF speedStats[3], speedCard, speedView, speedRunBtn, speedAllBtn, speedPingBtn, speedConnOuter, speedConnL, speedConnR, speedShareBtn;
     RectF speedHistClear;  // "Clear history" button on the History sub-view
     RectF speedSubOuter, speedSub0, speedSub1, speedSub2;  // "Speed testers | Ping testers | History" switch
     REAL speedTesterRowH = 0, speedRegionRowH = 0, speedHeaderH = 0, speedContentH = 0, speedHistoryChartH = 0;
@@ -8270,21 +8918,26 @@ static PopupLayout BuildPopupLayoutFor(REAL W, REAL H, REAL s, int tabOverride =
         const REAL runW = 92.0f * s * tz, allW = 88.0f * s * tz, pingW = 82.0f * s * tz, clearW = 104.0f * s * tz;
         // Hidden controls get an empty rect so they neither draw nor hit-test in the other sub-tab.
         L.speedRunBtn = L.speedAllBtn = L.speedPingBtn = L.speedHistClear = RectF(0, 0, 0, 0);
-        L.speedConnOuter = L.speedConnL = L.speedConnR = RectF(0, 0, 0, 0);
+        L.speedConnOuter = L.speedConnL = L.speedConnR = L.speedShareBtn = RectF(0, 0, 0, 0);
+        const REAL shareW = 92.0f * s * tz;
         if (g_speedSubView == 1) {
             L.speedPingBtn = RectF(m, y, pingW, ctlH);
             if (g_speedRunning.load()) L.speedRunBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, runW, ctlH);
+            L.speedShareBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, shareW, ctlH);
         } else if (g_speedSubView == 2) {
             // History: Run test starts a measurement of the selected tester; Clear history wipes the log.
             L.speedRunBtn = RectF(m, y, runW, ctlH);
             L.speedHistClear = RectF(L.speedRunBtn.GetRight() + ctlGap, y, clearW, ctlH);
+            L.speedShareBtn = RectF(L.speedHistClear.GetRight() + ctlGap, y, shareW, ctlH);
         } else {
             L.speedRunBtn = RectF(m, y, runW, ctlH);
             L.speedAllBtn = RectF(L.speedRunBtn.GetRight() + ctlGap, y, allW, ctlH);
-            REAL connW = std::min<REAL>(184.0f * s * tz, std::max<REAL>(104.0f * s, W - m - (L.speedAllBtn.GetRight() + 10.0f * s)));
+            L.speedShareBtn = RectF(L.speedAllBtn.GetRight() + ctlGap, y, shareW, ctlH);
+            REAL connW = std::min<REAL>(184.0f * s * tz, std::max<REAL>(104.0f * s, W - m - (L.speedShareBtn.GetRight() + 10.0f * s)));
             L.speedConnOuter = RectF(W - m - connW, y, connW, ctlH);
             L.speedConnL = RectF(L.speedConnOuter.X + 2.0f * s, y + 2.0f * s, 28.0f * s, ctlH - 4.0f * s);
             L.speedConnR = RectF(L.speedConnOuter.GetRight() - 30.0f * s, y + 2.0f * s, 28.0f * s, ctlH - 4.0f * s);
+            if (L.speedShareBtn.GetRight() + 12.0f * s > L.speedConnOuter.X) L.speedShareBtn = RectF(0, 0, 0, 0);
         }
         y += ctlH + gap;
         L.speedCard = RectF(m, y, cw, std::max<REAL>(96.0f * s, L.contentBottom - y));
@@ -10127,7 +10780,39 @@ struct CapForecast {
     std::wstring text;
 };
 
-static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int dayOfMonth, int daysInMonth, int month /* 1..12 */) {
+// v1.3.0: billing-cycle window from the chosen start day (1 = calendar month).
+struct BillingCycle {
+    int32_t startDay = 0, endDay = 0;
+    int cycleDay = 1, cycleDays = 1;
+};
+static BillingCycle ComputeBillingCycle(int32_t today, int billingDay) {
+    int y = 0, m = 0, d = 0;
+    CivilFromDays(today, &y, &m, &d);
+    BillingCycle c;
+    if (billingDay <= 1) {
+        c.startDay = (int32_t)DaysFromCivil(y, (unsigned)m, 1);
+        c.cycleDays = DaysInMonth(y, m);
+        c.endDay = c.startDay + c.cycleDays - 1;
+        c.cycleDay = ClampInt(d, 1, c.cycleDays);
+        return c;
+    }
+    auto anchor = [&](int yy, int mm) -> int32_t {
+        const int dd = ClampInt(billingDay, 1, DaysInMonth(yy, mm));
+        return (int32_t)DaysFromCivil(yy, (unsigned)mm, (unsigned)dd);
+    };
+    int py = y, pm = m - 1;
+    if (pm < 1) { pm = 12; py--; }
+    int ny = y, nm = m + 1;
+    if (nm > 12) { nm = 1; ny++; }
+    if (d >= billingDay) { c.startDay = anchor(y, m); c.endDay = anchor(ny, nm) - 1; }
+    else { c.startDay = anchor(py, pm); c.endDay = anchor(y, m) - 1; }
+    c.cycleDays = std::max(1, (int)(c.endDay - c.startDay + 1));
+    c.cycleDay = ClampInt((int)(today - c.startDay + 1), 1, c.cycleDays);
+    return c;
+}
+
+static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int dayOfMonth, int daysInMonth, int month /* 1..12 */,
+                                      bool cycleMode = false) {
     CapForecast f;
     if (!std::isfinite(capBytes) || capBytes <= 0.0 || daysInMonth <= 0) return f;
     dayOfMonth = ClampInt(dayOfMonth, 1, daysInMonth);
@@ -10144,10 +10829,11 @@ static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int d
         f.text = over > 0 ? L"Cap reached \u00B7 " + FormatBytes(over) + L" over" : std::wstring(L"Monthly cap reached");
         return f;
     }
-    if (usedBytes == 0) { f.text = L"No usage recorded yet this month"; return f; }
+    if (usedBytes == 0) { f.text = cycleMode ? L"No usage recorded yet this cycle" : L"No usage recorded yet this month"; return f; }
     if (daysAfter <= 0) {
         f.lastDay = true;
-        f.text = L"Last day of the month \u00B7 " + FormatBytes((uint64_t)llround(f.remainingBytes)) + L" left in cap";
+        f.text = std::wstring(cycleMode ? L"Last day of the cycle \u00B7 " : L"Last day of the month \u00B7 ") +
+                 FormatBytes((uint64_t)llround(f.remainingBytes)) + L" left in cap";
         return f;
     }
     const double needDays = (capBytes - used) / f.paceBytesPerDay;   // pace > 0 here
@@ -10157,11 +10843,13 @@ static CapForecast ComputeCapForecast(uint64_t usedBytes, double capBytes, int d
         f.willExceed = true;
         f.reachDay = dayOfMonth + std::max(1, daysToReach);
         wchar_t b[64];
-        swprintf(b, 64, L"At this pace: cap reached on %d %ls", f.reachDay, mon);
+        if (cycleMode) swprintf(b, 64, L"At this pace: cap reached on cycle day %d", f.reachDay);
+        else swprintf(b, 64, L"At this pace: cap reached on %d %ls", f.reachDay, mon);
         f.text = std::wstring(b) + L" \u00B7 to avoid it, " + budget;
     } else {
         wchar_t b[80];
-        swprintf(b, 80, L"At this pace: %.0f%% of cap by %d %ls", f.projectedBytes / capBytes * 100.0, daysInMonth, mon);
+        if (cycleMode) swprintf(b, 80, L"At this pace: %.0f%% of cap by cycle end", f.projectedBytes / capBytes * 100.0);
+        else swprintf(b, 80, L"At this pace: %.0f%% of cap by %d %ls", f.projectedBytes / capBytes * 100.0, daysInMonth, mon);
         f.text = std::wstring(b) + L" \u00B7 to stay under, " + budget;
     }
     return f;
@@ -10193,11 +10881,23 @@ static void DrawMonthlyTab(Graphics& g, const PopupLayout& L, const Palette& pal
     if (L.hasCap && monthCapGB > 0) {
         DrawBentoCard(g, L.capRect, pal, s);
         double capBytes = (double)monthCapGB * 1024.0 * 1024.0 * 1024.0;
-        double ratio = capBytes > 0 ? (double)mt.Total() / capBytes : 0.0, pct = ratio * 100.0;
+        // v1.3.0: the cap counts the billing cycle when it starts on a day other than the 1st.
+        const int billDay = ClampInt(GetUiPrefs().billingDay, 1, 28);
+        uint64_t capUsed = mt.Total();
+        int capDay = dayOfMonth, capDays = daysThisMonth;
+        if (billDay > 1) {
+            const BillingCycle bc = ComputeBillingCycle(today, billDay);
+            capDay = bc.cycleDay; capDays = bc.cycleDays;
+            uint64_t sum = 0;
+            for (const auto& kv : g_history.GetDays())
+                if (kv.first >= bc.startDay && kv.first <= bc.endDay && kv.first <= today) sum += kv.second.Total();
+            capUsed = sum;
+        }
+        double ratio = capBytes > 0 ? (double)capUsed / capBytes : 0.0, pct = ratio * 100.0;
         bool over = ratio >= 1.0, warn = pct >= (double)set.capWarnPercent;
         Color barColor = over ? pal.danger : (warn ? pal.warn : pal.accentWarm);
-        DrawTextIn(g, L"Monthly cap", F.smallBold, pal.muted, L.capRect.X + 14 * s, L.capRect.Y + 7 * s, 140 * s, 16 * s, StringAlignmentNear);
-        wchar_t buf[192]; swprintf(buf, 192, L"%ls of %ls  \u00B7  %.1f%%", FormatBytes(mt.Total()).c_str(), FormatBytes((uint64_t)llround(capBytes)).c_str(), pct);
+        DrawTextIn(g, billDay > 1 ? L"Cycle cap" : L"Monthly cap", F.smallBold, pal.muted, L.capRect.X + 14 * s, L.capRect.Y + 7 * s, 140 * s, 16 * s, StringAlignmentNear);
+        wchar_t buf[192]; swprintf(buf, 192, L"%ls of %ls  \u00B7  %.1f%%", FormatBytes(capUsed).c_str(), FormatBytes((uint64_t)llround(capBytes)).c_str(), pct);
         DrawTextIn(g, buf, F.smallBold, over ? pal.danger : (warn ? pal.warn : pal.text), L.capRect.X + 140 * s, L.capRect.Y + 7 * s, L.capRect.Width - 154 * s, 16 * s, StringAlignmentFar, true);
         REAL barX = L.capRect.X + 14 * s, barY = L.capRect.Y + 29 * s, barW = L.capRect.Width - 28 * s, barH = 7 * s;
         FillRoundRect(g, barX, barY, barW, barH, barH / 2, pal.track);
@@ -10205,7 +10905,7 @@ static void DrawMonthlyTab(Graphics& g, const PopupLayout& L, const Palette& pal
         if (fillW > 0.5f) FillRoundRect(g, barX, barY, std::max(fillW, barH), barH, barH / 2, barColor);
         if (set.capWarnPercent > 0 && set.capWarnPercent < 100) DrawHairline(g, barX + barW * ((REAL)set.capWarnPercent / 100.0f) - 0.5f * s, barY - 2 * s, std::max(1.0f, s), WithAlpha(pal.text, 130), barH + 4 * s);
         // Forecast line under the bar: when the cap would be hit at this pace and the daily budget.
-        const CapForecast fc = ComputeCapForecast(mt.Total(), capBytes, dayOfMonth, daysThisMonth, st.wMonth);
+        const CapForecast fc = ComputeCapForecast(capUsed, capBytes, capDay, capDays, st.wMonth, billDay > 1);
         if (!fc.text.empty())
             DrawFittedText(g, fc.text, F.tiny, over ? pal.danger : (fc.willExceed ? pal.warn : pal.muted),
                            L.capRect.X + 14 * s, L.capRect.Y + 39 * s, L.capRect.Width - 28 * s, 15 * s, StringAlignmentNear, 0.0f, 0.7f);
@@ -10490,6 +11190,35 @@ static void DrawSpeedHistoryChart(Graphics& g, const RectF& area, const std::vec
                         F.tiny, pal.faint, s);
 }
 
+static bool SpeedHasAnyResult() {
+    if (SpeedGetHeadline().result.valid) return true;
+    for (const SpeedResult& r : SpeedGetTesters()) if (r.valid && (r.downMB > 0.0 || r.latencyMs > 0.0)) return true;
+    return false;
+}
+
+// v1.3.0: plain-text summary copied by the Speed tab's "Copy result" button.
+static std::wstring SpeedShareText() {
+    std::wstring out;
+    const SpeedHeadline head = SpeedGetHeadline();
+    if (head.result.valid) out += L"Tray Network Meter \u00B7 speed test \u00B7 " + SpeedLocalTimeText(head.result.whenUnix) + L"\r\n";
+    bool any = false;
+    auto line = [&](const SpeedResult& r) {
+        out += L"\u25BC " + FormatMbps(r.downMbps) + L" Mbps  \u00B7  \u25B2 " + (r.upMB > 0.0 ? FormatMbps(r.upMbps) + L" Mbps" : std::wstring(L"n/a"));
+        if (r.latencyMs > 0.0) {
+            out += L"  \u00B7  ping " + FormatMs(r.latencyMs) + L" ms";
+            if (r.jitterMs > 0.0) out += L" (jitter " + FormatMs(r.jitterMs) + L" ms)";
+            if (r.loadedMs > 0.0) out += L", loaded " + FormatMs(r.loadedMs) + L" ms";
+        }
+        const int si = SpeedSourceIndexById(r.id);
+        if (si >= 0) out += std::wstring(L"  \u00B7  ") + kSpeedSources[si].name;
+        out += L"\r\n";
+        any = true;
+    };
+    for (const SpeedResult& r : SpeedGetTesters()) if (r.valid && r.downMB > 0.0) line(r);
+    if (!any && head.result.valid) line(head.result);
+    return any ? out : std::wstring();
+}
+
 static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
     REAL s = L.s;
     const bool running = g_speedRunning.load();
@@ -10519,8 +11248,10 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
     bool activePhase[3] = {false, false, false};
     if (haveLive) {
         const SpeedSource& src = kSpeedSources[ClampInt(liveIdx >= 0 ? liveIdx : sel, 0, kSpeedSourceCount - 1)];
-        if (live.latencyMs > 0.0) { cards[2].value = FormatMs(live.latencyMs) + L" ms"; cards[2].cap = FormatMs(live.jitterMs) + L" ms jitter"; }
-        else { cards[2].cap = L"round trip  \u00B7  testing\u2026"; activePhase[2] = true; }
+        if (live.latencyMs > 0.0) {
+            cards[2].value = FormatMs(live.latencyMs) + L" ms"; cards[2].cap = FormatMs(live.jitterMs) + L" ms jitter";
+            if (live.loadedMs > 0.0) cards[2].cap += L"  \u00B7  loaded " + FormatMs(live.loadedMs) + L" ms";
+        } else { cards[2].cap = L"round trip  \u00B7  testing\u2026"; activePhase[2] = true; }
         if (live.downMB > 0.0) { cards[0].value = FormatMbps(live.downMbps) + L" Mbps"; cards[0].cap = std::wstring(L"Mbps  \u00B7  ") + src.name; }
         else if (phase == SPEED_DOWNLOAD) {
             // The first kSpeedWarmupMs of the phase is discarded, so no rate is shown yet.
@@ -10544,7 +11275,10 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
             cards[0].cap = head.srcIdx >= 0 ? std::wstring(L"Mbps  \u00B7  ") + kSpeedSources[head.srcIdx].name : std::wstring(L"Mbps  \u00B7  best result");
         }
         if (h.valid && h.upMB > 0.0) cards[1].value = FormatMbps(h.upMbps) + L" Mbps";
-        if (h.valid && h.latencyMs > 0.0) { cards[2].value = FormatMs(h.latencyMs) + L" ms"; cards[2].cap = FormatMs(h.jitterMs) + L" ms jitter"; }
+        if (h.valid && h.latencyMs > 0.0) {
+            cards[2].value = FormatMs(h.latencyMs) + L" ms"; cards[2].cap = FormatMs(h.jitterMs) + L" ms jitter";
+            if (h.loadedMs > 0.0) cards[2].cap += L"  \u00B7  loaded " + FormatMs(h.loadedMs) + L" ms";
+        }
     } else {
         cards[0].cap = L"Mbps  \u00B7  queued"; cards[1].cap = L"Mbps  \u00B7  queued"; cards[2].cap = L"round trip  \u00B7  queued";
     }
@@ -10573,19 +11307,23 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
                        StringAlignmentCenter, 4 * s, 0.72f);
     };
     const bool pingView = g_speedSubView == 1;
+    const bool canShare = SpeedHasAnyResult();
     if (pingView) {
         // Ping testers sub-tab: only Ping all (plus Cancel while a job is running).
         drawBtn(L.speedPingBtn, regionNow ? L"Pinging\u2026" : L"Ping all", HIT_SPEED_PING, false, running);
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
     } else if (historyView) {
         // History sub-tab: measure the selected tester again, or wipe the saved log.
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
         else drawBtn(L.speedRunBtn, L"Run test", HIT_SPEED_RUN, true, false);
         drawBtn(L.speedHistClear, L"Clear history", HIT_SPEED_HIST_CLEAR, false, running || hist.empty());
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
     } else {
         if (running) drawBtn(L.speedRunBtn, L"Cancel", HIT_SPEED_RUN, false, false);
         else drawBtn(L.speedRunBtn, L"Run test", HIT_SPEED_RUN, true, false);
         drawBtn(L.speedAllBtn, g_speedSweep.load() ? L"Testing\u2026" : L"Test all", HIT_SPEED_ALL, false, running);
+        drawBtn(L.speedShareBtn, L"Copy result", HIT_SPEED_SHARE, false, !canShare);
 
         // Parallel connections selector [- N +] (fixed while a job runs)
         {
@@ -10810,6 +11548,7 @@ static void DrawSpeedTab(Graphics& g, const PopupLayout& L, const Palette& pal, 
                 DrawFittedText(g, nm, F.bodyBold, pal.text, view.X + 2 * s, textTop, w * 0.46f - 8 * s, listNameH, StringAlignmentNear, 0.0f, 0.74f);
                 std::wstring sub = SpeedLocalTimeText(hr.whenUnix);
                 if (hr.latencyMs > 0.0) sub += L" \u00B7 " + FormatMs(hr.latencyMs) + L" ms";
+                if (hr.loadedMs > 0.0) sub += L" \u00B7 loaded " + FormatMs(hr.loadedMs) + L" ms";
                 DrawFittedText(g, sub, F.tiny, pal.faint, view.X + 2 * s, textTop + listNameH, w * 0.46f - 8 * s, listSubH, StringAlignmentNear, 0.0f, 0.8f);
                 const bool downOk = hr.downMB > 0.0, upOk = hr.upMB > 0.0;
                 const REAL numY = rY + (rowH - listNumH) / 2.0f;
@@ -10861,7 +11600,12 @@ enum SetTarget {
     SET_RULE_LIMIT, SET_RULE_LIMIT_TEXT, SET_RULE_PERIOD, SET_RULE_WARN, SET_RULE_SCOPE, SET_RULE_ADAPTER, SET_RULE_ACTION, SET_RULE_REMOVE,
     // Round 9: one widget view choice + the Wi-Fi tooltip line.
     SET_W_KIND, SET_W_WIFI_TIP,
-    SET_OPEN_WINDHAWK, SET_CHECK_UPDATE
+    SET_OPEN_WINDHAWK, SET_CHECK_UPDATE, SET_UPDATE_NOTES,
+    // v1.3.0: idle dim, metered/battery awareness, billing cycle, notifications, diagnostics, backups.
+    SET_AUTO_DIM, SET_PAUSE_METERED, SET_PAUSE_BATTERY, SET_BILLING_DAY,
+    SET_NOTIFY_UPDATES, SET_QUIET_ENABLED, SET_QUIET_FROM, SET_QUIET_TO,
+    SET_DIAG_LOG, SET_COPY_DIAG, SET_DATA_BACKUP, SET_DATA_RESTORE,
+    SET_IMPORT_FROM_APP, SET_SEND_TO_MOD
 #ifdef TNM_STANDALONE
     ,
     // Standalone: the Windhawk schema settings, editable in-app and applied live.
@@ -10903,6 +11647,12 @@ static std::wstring UpdateStatusText();
 static std::wstring UpdateButtonLabel(bool* busyOut = nullptr, bool* openOut = nullptr);
 static void UpdateRequestCheck(bool manual);
 static void UpdateOpenDownloaded();
+#ifdef TNM_STANDALONE
+static bool UpdateReadyToInstall();
+static void UpdateInstallReadyNow();
+#endif
+static std::wstring UpdateLastCheckedText();
+static std::wstring UpdateNotesText();
 
 static int SetEditCode(int target, int rule) { return target * 16 + (rule + 1); }
 static bool MatchesSearch(const std::wstring& hay, const std::wstring& needleLower) {
@@ -10916,6 +11666,16 @@ static const wchar_t* kSpeedConnNames[4] = {L"1 connection", L"2 connections", L
 static const wchar_t* kRulePeriodNames[3] = {L"Monthly", L"Weekly", L"Daily"};
 static const wchar_t* kRuleScopeNames[2] = {L"All adapters in use", L"Specific adapter"};
 static const wchar_t* kRuleActionNames[3] = {L"Warn only", L"Cut internet", L"Warn + cut"};
+static const wchar_t* kAutoDimNames[4] = {L"Off", L"After 10 s", L"After 30 s", L"After 60 s"};
+static const wchar_t* kBillingDayNames[4] = {L"Day 1", L"Day 5", L"Day 10", L"Day 15"};
+static int QuietTimeIndex(int minutes) {
+    int best = 0, bestDiff = 100000;
+    for (int i = 0; i < 48; i++) {
+        const int d = abs(kQuietTimeOptions[i] - minutes);
+        if (d < bestDiff) { bestDiff = d; best = i; }
+    }
+    return best;
+}
 
 static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstring& search, int blockedCount) {
     std::vector<SetRow> all;
@@ -10967,6 +11727,8 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(L"Widget", L"Widget view", L"What the taskbar pill shows. Middle-click, the mouse wheel or the right-click menu switch it too. A running speed test, its short result flash, No internet and Paused still take over while they apply", CTL_CHOICE, SET_W_KIND, -1, KindName((WidgetKind)curKind));
     }
     add(L"Widget", L"Wi-Fi details in tooltip", L"Show SSID, band, link speed and signal on hover; the line turns amber/red when the signal is weak", CTL_TOGGLE, SET_W_WIFI_TIP, -1, L"", p.wWifiTip != 0);
+    add(L"Widget", L"Dim pill when idle", L"Fade the pill while no traffic is flowing and the pointer is away; hover or click brings it back. Drag the pill along the taskbar to move it", CTL_CHOICE, SET_AUTO_DIM, -1,
+        kAutoDimNames[OptionIndex(kAutoDimOptions, 4, p.autoDimSec)]);
 #ifdef TNM_STANDALONE
     {
         auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
@@ -11064,10 +11826,20 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
     {
         bool busy = false, openReady = false;
         const std::wstring btn = UpdateButtonLabel(&busy, &openReady);
-        add(L"App updates", L"Check for updates", UpdateStatusText(), CTL_BUTTON, SET_CHECK_UPDATE, -1, btn, false, 0.0f, 0, 0, 1, L"", busy);
+        const std::wstring status = UpdateStatusText() + L" \u00B7 " + UpdateLastCheckedText();
+        add(L"App updates", L"Check for updates", status, CTL_BUTTON, SET_CHECK_UPDATE, -1, btn, false, 0.0f, 0, 0, 1, L"", busy);
+        const std::wstring notes = UpdateNotesText();
+        if (!notes.empty()) {
+            std::wstring first = notes;
+            const size_t nl = first.find(L'\n');
+            if (nl != std::wstring::npos) first = first.substr(0, nl);
+            first = Trim(first);
+            if (first.size() > 140) first = first.substr(0, 140) + L"\u2026";
+            add(L"App updates", L"What's new", first, CTL_BUTTON, SET_UPDATE_NOTES, -1, L"Copy notes");
+        }
         const bool autoUpd = schemaSet.autoUpdate;
 #ifdef TNM_STANDALONE
-        add(L"App updates", L"Automatic updates", L"Check for a new release in the background about once a day and install it automatically", CTL_TOGGLE, SET_TNM_AUTOUPDATE, -1, L"", autoUpd);
+        add(L"App updates", L"Automatic updates", L"Check for a new release in the background about once a day; when one is ready you choose Restart now or Later", CTL_TOGGLE, SET_TNM_AUTOUPDATE, -1, L"", autoUpd);
 #else
         add(L"App updates", L"Automatic updates", L"Checks for and saves new releases about once a day; change this in Windhawk > Tray Network Meter > Settings", CTL_BUTTON, SET_OPEN_WINDHAWK, -1,
             autoUpd ? L"On \u00B7 Windhawk" : L"Off \u00B7 Windhawk");
@@ -11091,6 +11863,8 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(L"Data limits", L"Custom monthly cap", L"Type any exact monthly limit in GB (over 200 works too); 0 turns the cap off",
             CTL_TEXT, SET_MONTHLY_CAP_TEXT, -1, effCap > 0 ? std::to_wstring(effCap) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
     }
+    add(L"Data limits", L"Billing cycle starts on", L"Day of the month the monthly cap forecast counts from (Day 1 = calendar month)", CTL_CHOICE, SET_BILLING_DAY, -1,
+        kBillingDayNames[OptionIndex(kBillingDayOptions, 4, p.billingDay)]);
     add(L"Data limits", L"Add data limit", L"Warn or cut the connection when usage crosses a limit", CTL_BUTTON, SET_ADD_RULE, -1, L"Add limit", false, 0.0f, 0, 0, 1, L"", (int)p.capRules.size() >= kMaxCapRules);
     for (int i = 0; i < (int)p.capRules.size(); i++) {
         const CapRule& r = p.capRules[i];
@@ -11109,6 +11883,31 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(sec, L"When reached", L"Cut internet disconnects Wi-Fi directly, or disables the adapter (needs administrator rights; re-enable it here or in Windows)", CTL_CHOICE, SET_RULE_ACTION, i, kRuleActionNames[ClampInt(r.action, 0, 2)]);
         add(sec, L"Remove this limit", L"Delete this limit rule", CTL_BUTTON, SET_RULE_REMOVE, i, L"Remove");
     }
+
+    // Metered & battery (v1.3.0)
+    add(L"Metered & battery", L"Pause on metered", L"Stop recording while Windows reports this internet connection as metered (mobile data, capped hotspot)", CTL_TOGGLE, SET_PAUSE_METERED, -1, L"", p.pauseOnMetered != 0);
+    add(L"Metered & battery", L"Pause on battery", L"Stop recording while the PC runs on battery power", CTL_TOGGLE, SET_PAUSE_BATTERY, -1, L"", p.pauseOnBattery != 0);
+
+    // Notifications (v1.3.0)
+    add(L"Notifications", L"Update ready alert", L"Windows notification when a new version has been downloaded and is ready to install", CTL_TOGGLE, SET_NOTIFY_UPDATES, -1, L"", p.notifyUpdates != 0);
+    add(L"Notifications", L"Quiet hours", L"Silence Windows notifications (cap alerts, updates) during the quiet window", CTL_TOGGLE, SET_QUIET_ENABLED, -1, L"", p.quietEnabled != 0);
+    add(L"Notifications", L"Quiet from", L"Start of the quiet window", CTL_CHOICE, SET_QUIET_FROM, -1, FormatMinutesHm(p.quietStart));
+    add(L"Notifications", L"Quiet to", L"End of the quiet window", CTL_CHOICE, SET_QUIET_TO, -1, FormatMinutesHm(p.quietEnd));
+
+    // History & backup (v1.3.0): rolling .bak recovery, portable backup folders and Windhawk exchange.
+    add(L"History & backup", L"Back up data", L"Save history.dat and app_history.dat to a timestamped folder in Downloads", CTL_BUTTON, SET_DATA_BACKUP, -1, L"Back up now");
+    add(L"History & backup", L"Restore automatic backup", L"Put the last saved .bak copies back in place (history.dat.bak, app_history.dat.bak)", CTL_BUTTON, SET_DATA_RESTORE, -1,
+        L"Restore", false, 0.0f, 0, 0, 1, L"", !HasAnyDataBackup());
+#ifdef TNM_STANDALONE
+    add(L"History & backup", L"Import history or backup", L"Copy history.dat and app_history.dat from a backup folder or the Windhawk mod's data folder (existing app history is replaced)", CTL_BUTTON, SET_TNM_IMPORT, -1, L"Import\u2026");
+    add(L"History & backup", L"Send history to Windhawk mod", L"Stage this app's history for the Windhawk mod; afterwards open the mod's Settings \u203A History & backup and choose Import from tray app", CTL_BUTTON, SET_SEND_TO_MOD, -1, L"Send");
+#else
+    add(L"History & backup", L"Import from tray app", L"Copy history.dat and app_history.dat staged by the standalone TrayNetworkMeter app (Settings \u203A History & backup \u203A Send history to Windhawk mod)", CTL_BUTTON, SET_IMPORT_FROM_APP, -1, L"Import");
+#endif
+
+    // Diagnostics (v1.3.0)
+    add(L"Diagnostics", L"Diagnostics log", L"Append tracking events and errors to diagnostics.log in the data folder (rotates at 512 KB)", CTL_TOGGLE, SET_DIAG_LOG, -1, L"", p.diagLog != 0);
+    add(L"Diagnostics", L"Copy diagnostics", L"Copy version, tracking state, data file status and recent log lines to the clipboard", CTL_BUTTON, SET_COPY_DIAG, -1, L"Copy");
 
 #ifdef TNM_STANDALONE
     {
@@ -11134,7 +11933,6 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
 
         // Startup & data.
         add(L"Startup & data", L"Start with Windows", L"Launch TrayNetworkMeter when you sign in (current user, no administrator rights needed)", CTL_TOGGLE, SET_TNM_AUTOSTART, -1, L"", TNM_AutostartEnabled());
-        add(L"Startup & data", L"Import history from Windhawk", L"Copy the Windhawk mod's history.dat and app_history.dat into this app (read-only from Windhawk; existing app history is replaced; close both apps to avoid drift)", CTL_BUTTON, SET_TNM_IMPORT, -1, L"Import\u2026");
     }
 #endif
 
@@ -11447,6 +12245,7 @@ static std::vector<KbTarget> CollectKbTargets(const PopupLayout& L, const Settin
         add(HIT_SPEED_CONN_L, L.speedConnL);
         add(HIT_SPEED_CONN_R, L.speedConnR);
         if (g_speedSubView == 2) add(HIT_SPEED_HIST_CLEAR, L.speedHistClear);
+        add(HIT_SPEED_SHARE, L.speedShareBtn);
     }
     return t;
 }
@@ -11733,6 +12532,82 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
         case SET_ANIM_ENABLED: p.animEnabled = p.animEnabled ? 0 : 1; commit(); return;
         case SET_ANIM_TABS: p.animTabs = p.animTabs ? 0 : 1; commit(); return;
         case SET_CAP_DESKTOP_NOTIFY: p.capDesktopNotify = p.capDesktopNotify ? 0 : 1; commit(); return;
+        case SET_AUTO_DIM: {
+            const int idx = OptionIndex(kAutoDimOptions, 4, p.autoDimSec);
+            p.autoDimSec = kAutoDimOptions[(idx + (hit.part == 1 ? 3 : 1)) % 4];
+            commit();
+            if (HWND w = g_hWidget.load()) PostMessageW(w, APP_WM_SETTINGS, 0, 0);
+            return;
+        }
+        case SET_PAUSE_METERED: p.pauseOnMetered = p.pauseOnMetered ? 0 : 1; commit(); return;
+        case SET_PAUSE_BATTERY: p.pauseOnBattery = p.pauseOnBattery ? 0 : 1; commit(); return;
+        case SET_BILLING_DAY: {
+            const int idx = OptionIndex(kBillingDayOptions, 4, p.billingDay);
+            p.billingDay = kBillingDayOptions[(idx + (hit.part == 1 ? 3 : 1)) % 4];
+            commit();
+            return;
+        }
+        case SET_NOTIFY_UPDATES: p.notifyUpdates = p.notifyUpdates ? 0 : 1; commit(); return;
+        case SET_QUIET_ENABLED: p.quietEnabled = p.quietEnabled ? 0 : 1; commit(); return;
+        case SET_QUIET_FROM: case SET_QUIET_TO: {
+            const int idx = QuietTimeIndex(r.target == SET_QUIET_FROM ? p.quietStart : p.quietEnd);
+            const int next = (idx + (hit.part == 1 ? 47 : 1)) % 48;
+            if (r.target == SET_QUIET_FROM) p.quietStart = kQuietTimeOptions[next];
+            else p.quietEnd = kQuietTimeOptions[next];
+            commit();
+            return;
+        }
+        case SET_DIAG_LOG: p.diagLog = p.diagLog ? 0 : 1; commit(); return;
+        case SET_COPY_DIAG: {
+            const std::wstring diag = BuildDiagnosticsText();
+            if (CopyTextToClipboard(hwnd, diag)) TriggerToast(hwnd, L"Diagnostics copied to clipboard");
+            else TriggerToast(hwnd, L"Could not copy diagnostics", false);
+            return;
+        }
+        case SET_DATA_BACKUP: {
+            std::wstring folder, name;
+            if (ExportDataArchive(&folder, &name)) { DiagLog(L"backup archive saved: %ls", name.c_str()); TriggerToast(hwnd, L"Backup saved to Downloads\\" + name, true, 6.0f); }
+            else { DiagLog(L"backup archive failed"); TriggerToast(hwnd, L"Nothing to back up yet or Downloads is not writable", false, 6.0f); }
+            return;
+        }
+        case SET_DATA_RESTORE: {
+            if (r.disabled) return;
+            if (RestoreDataBackupAll()) { DiagLog(L"history restored from automatic backup"); TriggerToast(hwnd, L"History restored from automatic backup"); }
+            else { DiagLog(L"backup restore failed"); TriggerToast(hwnd, L"Could not restore the backup", false, 6.0f); }
+            return;
+        }
+#ifndef TNM_STANDALONE
+        case SET_IMPORT_FROM_APP: {
+            const std::wstring local = LocalAppDataDir();
+            std::vector<std::wstring> cands;
+            cands.push_back(WindhawkExchangeDir());
+            if (!local.empty()) {
+                cands.push_back(local + L"\\TrayNetworkMeter\\data");
+                cands.push_back(local + L"\\TrayNetworkMeter");
+            }
+            const std::wstring dir = FindHistoryFolder(cands);
+            const int imported = dir.empty() ? 0 : ImportHistoryFromFolder(dir);
+            DiagLog(L"import from tray app: %ls (result=%d)", dir.empty() ? L"no folder" : dir.c_str(), imported);
+            if (imported) {
+                TriggerToast(hwnd, (imported == 3 ? L"History and app history imported from the tray app" : (imported & 1 ? L"History imported from the tray app" : L"App history imported from the tray app")), true, 6.0f);
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                TriggerToast(hwnd, L"No history from the tray app found \u00B7 use Send history to Windhawk mod in the app first", false, 7.0f);
+            }
+            return;
+        }
+#else
+        case SET_SEND_TO_MOD: {
+            std::wstring dir;
+            const int sent = SendHistoryToWindhawkStaging(&dir);
+            DiagLog(L"stage history for Windhawk: %ls (result=%d)", dir.empty() ? L"failed" : dir.c_str(), sent);
+            if (sent == 3) TriggerToast(hwnd, L"History staged for the Windhawk mod \u00B7 import it in the mod's Settings", true, 6.0f);
+            else if (sent) TriggerToast(hwnd, L"Part of the history was staged \u00B7 import it in the mod's Settings", true, 6.0f);
+            else TriggerToast(hwnd, L"No history to send yet", false, 6.0f);
+            return;
+        }
+#endif
         case SET_START_TAB: p.startTab = (ClampInt(p.startTab, 0, 5) + (hit.part == 1 ? 5 : 1)) % 6; commit(); return;
         case SET_UPDATE_INTERVAL:
             p.updateIntervalMs = kUpdateIntervalOptions[(OptionIndex(kUpdateIntervalOptions, 5, p.updateIntervalMs) + (hit.part == 1 ? 4 : 1)) % 5];
@@ -11774,6 +12649,13 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
 #endif
         case SET_CHECK_UPDATE: {
             if (r.disabled) return;
+#ifdef TNM_STANDALONE
+            if (UpdateReadyToInstall()) {
+                UpdateInstallReadyNow();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+#endif
             bool openReady = false;
             UpdateButtonLabel(nullptr, &openReady);
             if (openReady) {
@@ -11784,6 +12666,12 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
                 StartPopupAnim(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            return;
+        }
+        case SET_UPDATE_NOTES: {
+            const std::wstring notes = UpdateNotesText();
+            if (!notes.empty() && CopyTextToClipboard(hwnd, notes)) TriggerToast(hwnd, L"Release notes copied");
+            else if (!notes.empty()) TriggerToast(hwnd, L"Could not copy the release notes", false);
             return;
         }
         case SET_RULE_REMOVE:
@@ -12091,6 +12979,7 @@ static void HideDesktopBalloon(HWND hwnd) {
 
 static void ShowDesktopBalloon(HWND hwnd, const std::wstring& title, const std::wstring& text, bool warning) {
     if (!hwnd) return;
+    if (QuietHoursActiveNow()) return;   // v1.3.0: quiet hours silence Windows notifications
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
     nid.hWnd = hwnd;
@@ -12115,6 +13004,70 @@ static void DrawPopupTabContent(Graphics& g, const PopupLayout& L, const Palette
         case PopupTab::Monthly: DrawMonthlyTab(g, L, pal, F, set, live.combined); break;
         case PopupTab::Speed: DrawSpeedTab(g, L, pal, F); break;
     }
+}
+
+// v1.3.0: first-run welcome card and the keyboard-shortcut sheet (F1 / tray menu). Both draw
+// over the tab content area and are dismissed by any click or Esc.
+static bool OverlayOpen() { return g_showShortcuts || g_showWelcome; }
+
+static void DrawOverlayCard(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
+    const REAL s = L.s;
+    SolidBrush bg(pal.ground);
+    const REAL top = L.contentY - 2 * s, h = (L.contentBottom - L.contentY) + 4 * s;
+    g.FillRectangle(&bg, RectF(0, top, L.W, h));
+    GraphicsState clip = g.Save();
+    g.SetClip(RectF(0, top, L.W, h));
+    const REAL x = L.m + 6 * s, w = L.W - 2 * x;
+    REAL y = L.contentY + 10 * s;
+    DrawTextIn(g, g_showWelcome ? L"Welcome to Tray Network Meter" : L"Keyboard shortcuts and gestures", F.title,
+               pal.text, x, y, w, 26 * s, StringAlignmentNear, true);
+    y += 28 * s;
+    struct Row { const wchar_t* key; const wchar_t* desc; };
+    static const Row kWelcomeRows[] = {
+        {L"Pill", L"Live download and upload speed in the taskbar. Click it to open this dashboard."},
+        {L"Today", L"Last 60 seconds, 60 minutes or 24 hours plus today's top apps and hourly usage."},
+        {L"Apps", L"What is using bandwidth right now, in the last hour, today or over 30 days."},
+        {L"Daily / Monthly", L"Day-by-day history, monthly totals, data limits and the cap forecast."},
+        {L"Speed", L"Speed tests and ping against public testers; results are kept in history."},
+        {L"Pill menu", L"Right-click the pill for traffic source, theme, restore internet and more."},
+        {L"Move it", L"Drag the pill along the taskbar. Double-click it to re-dock the dashboard."},
+        {L"Shortcuts", L"Press F1 any time for the full list of keys and pill gestures."},
+    };
+    static const Row kShortcutRows[] = {
+        {L"Ctrl+Alt+N", L"Open or close the dashboard"},
+        {L"Ctrl+Alt+P", L"Pause or resume tracking"},
+        {L"Ctrl+Alt+S", L"Run a speed test (and open Speed)"},
+        {L"1 \u2013 5", L"Switch tab"},
+        {L"\u2190 / \u2192", L"Previous / next tab"},
+        {L"F1", L"This shortcut sheet"},
+        {L"Esc", L"Close the dashboard (or this sheet)"},
+        {L"Tab", L"Move keyboard focus (Shift+Tab goes back)"},
+        {L"Enter / Space", L"Activate the focused control"},
+        {L"Left / Right", L"Adjust a focused slider or choice"},
+        {L"F3 / Ctrl+F", L"Search settings"},
+        {L"Click pill", L"Open or close the dashboard"},
+        {L"Drag pill", L"Move the pill along the taskbar"},
+        {L"Long-press", L"Pause or resume tracking"},
+        {L"Double-click", L"Re-dock the dashboard"},
+        {L"Wheel", L"Change the pill view"},
+        {L"Middle-click", L"Cycle the pill view"},
+        {L"Right-click", L"Menu: what's using bandwidth, restore internet, source, theme"},
+    };
+    const Row* rows = g_showWelcome ? kWelcomeRows : kShortcutRows;
+    const int n = g_showWelcome ? (int)(sizeof(kWelcomeRows) / sizeof(kWelcomeRows[0]))
+                                : (int)(sizeof(kShortcutRows) / sizeof(kShortcutRows[0]));
+    const REAL avail = (L.contentBottom - 26 * s) - y;
+    const REAL step = ClampFloat(avail / (REAL)std::max(1, n), 15.0f * s, 25.0f * s);
+    const REAL keyW = std::min(150.0f * s, w * 0.28f);
+    for (int i = 0; i < n; i++) {
+        DrawTextIn(g, rows[i].key, F.monoBold, pal.text, x, y, keyW, step, StringAlignmentNear, true);
+        DrawTextIn(g, rows[i].desc, F.small, MixColor(pal.muted, pal.text, 0.40f), x + keyW + 10 * s, y, w - keyW - 10 * s,
+                   step, StringAlignmentNear, true);
+        y += step;
+    }
+    DrawTextIn(g, L"Click anywhere to continue", F.smallBold, pal.accent, x, L.contentBottom - 24 * s, w, 20 * s,
+               StringAlignmentNear, true);
+    g.Restore(clip);
 }
 
 static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& set, const LiveInfo& live) {
@@ -12214,6 +13167,7 @@ static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& 
             DrawPopupTabContent(g, L, pal, F, set, live, g_tab);
         }
         g.ResetTransform();
+        if (OverlayOpen()) DrawOverlayCard(g, L, pal, F);
     }
 
     Color srcFill = MixColor(pal.surface, pal.surfaceHover, g_anim.hover[HIT_SOURCE]);
@@ -12360,6 +13314,8 @@ static void HidePopupIfVisible() {
         ShowWindow(popup, SW_HIDE);
         g_popupVisible = false;
         g_popupResizing = false;
+        g_showShortcuts = false;
+        if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
         g_popupHiddenAt = GetTickCount64();
         // Release the dashboard's large surfaces while it is closed.
         FreePopupBackBuffer();
@@ -12522,6 +13478,8 @@ static void TogglePopup(HWND widget) {
     if (g_showSettings) { CommitSettingsEdit(false); g_showSettings = false; }
     g_setEdit = kEditNone; g_setEditBuf.clear(); g_setHoverRow = -1; g_setHoverPart = -1; g_setDragRow = -1;
     g_setSearch.clear();
+    g_showShortcuts = false;
+    g_showWelcome = Wh_GetIntValue(L"UI.FirstRun", 1) != 0;
     {
         UiPrefs up = GetUiPrefs();
         if (g_openTabOverride >= 0 && g_openTabOverride < kPopupTabCount) {
@@ -12564,7 +13522,35 @@ static void TogglePopup(HWND widget) {
     StartPopupAnim(popup);
 }
 
-// ===========================================================================
+
+// v1.3.0: overlays and the "What's using bandwidth?" shortcut.
+static void SwitchPopupTab(HWND hwnd, PopupTab next);   // 32_popup_interaction.inc
+
+static void OpenShortcutsOverlay() {
+    HWND widget = g_hWidget.load();
+    if (!widget) return;
+    if (!g_popupVisible) TogglePopup(widget);
+    g_showWelcome = false;
+    g_showShortcuts = true;
+    if (HWND popup = g_hPopup.load()) { StartPopupAnim(popup); InvalidateRect(popup, nullptr, FALSE); }
+}
+
+static void OpenWhatsUsingBandwidth() {
+    HWND widget = g_hWidget.load();
+    if (!widget) return;
+    if (!g_popupVisible) {
+        g_openTabOverride = (int)PopupTab::Apps;
+        TogglePopup(widget);
+    }
+    g_showWelcome = false;
+    g_showShortcuts = false;
+    Wh_SetIntValue(L"UI.FirstRun", 0);
+    g_appFilter = AppFilter::All;
+    g_appTimeframe = AppTimeframe::Live;
+    g_appSort = AppSort::Speed;
+    g_appSortAsc = false;
+    if (HWND popup = g_hPopup.load()) SwitchPopupTab(popup, PopupTab::Apps);
+}// ===========================================================================
 // Popup Interaction & 60fps Animation Loop
 // ===========================================================================
 static HitId PopupHitTest(const PopupLayout& L, const POINT& pt) {
@@ -12619,6 +13605,7 @@ static HitId PopupHitTest(const PopupLayout& L, const POINT& pt) {
         if (HitRect(L.speedSub1, pt)) return HIT_SPEED_SUB_1;
         if (HitRect(L.speedSub2, pt)) return HIT_SPEED_SUB_2;
         if (HitRect(L.speedHistClear, pt)) return HIT_SPEED_HIST_CLEAR;
+        if (HitRect(L.speedShareBtn, pt)) return HIT_SPEED_SHARE;
         // Tester rows are hit-tested through the same fastest-first order they are drawn in;
         // the ping list rows are display-only.
         if (g_speedSubView == 0 && HitRect(L.speedView, pt)) {
@@ -13269,6 +14256,14 @@ static void ShowAppContextMenu(HWND hwnd, const AppRowView& app, POINT screenPt)
 
 static void HandlePopupClick(HWND hwnd, int x, int y) {
     POINT pt{x, y};
+    if (OverlayOpen()) {
+        // Any click dismisses the welcome card / shortcut sheet.
+        g_showShortcuts = false;
+        if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+        StartPopupAnim(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return;
+    }
     PopupLayout L = BuildPopupLayout(hwnd);
 
     // A pinned graph card stays open until the user clicks the same bucket again, picks another
@@ -13470,6 +14465,15 @@ static void HandlePopupClick(HWND hwnd, int x, int y) {
             g_speedSubView = 2; g_hoverRow = -1; StartPopupAnim(hwnd); InvalidateRect(hwnd, nullptr, FALSE);
             return;
         }
+        if (HitRect(L.speedShareBtn, pt)) {
+            const std::wstring txt = SpeedShareText();
+            if (!txt.empty()) {
+                if (CopyTextToClipboard(hwnd, txt)) TriggerToast(hwnd, L"Speed result copied to clipboard");
+                else TriggerToast(hwnd, L"Could not copy the result", false);
+            } else TriggerToast(hwnd, L"Run a speed test first", false);
+            StartPopupAnim(hwnd); InvalidateRect(hwnd, nullptr, FALSE);
+            return;
+        }
         if (HitRect(L.speedHistClear, pt)) {
             if (!g_speedRunning.load() && !SpeedGetHistory().empty()) {
                 SpeedClearHistory();
@@ -13617,6 +14621,7 @@ static void HandlePopupMouseMove(HWND hwnd, int x, int y) {
 }
 
 static void HandlePopupWheel(HWND hwnd, short delta, int screenX, int screenY) {
+    if (OverlayOpen()) return;
     POINT pt{screenX, screenY};
     ScreenToClient(hwnd, &pt);
     PopupLayout L = BuildPopupLayout(hwnd);
@@ -13807,6 +14812,21 @@ static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
             break;
         case WM_KEYDOWN:
             if (HandleSettingsEditKey(hwnd, wParam)) return 0;
+            if (wParam == VK_F1) {
+                if (g_showShortcuts) g_showShortcuts = false;
+                else { g_showShortcuts = true; g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (OverlayOpen() && wParam == VK_ESCAPE) {
+                g_showShortcuts = false;
+                if (g_showWelcome) { g_showWelcome = false; Wh_SetIntValue(L"UI.FirstRun", 0); }
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return 0;
+            }
+            if (OverlayOpen()) return 0;   // the welcome card / shortcut sheet is modal to the keyboard
             if (wParam == VK_ESCAPE) {
                 if (g_showSettings) { CloseSettingsPage(hwnd); return 0; }
                 if (!g_selectedAppKey.empty()) {
@@ -13968,6 +14988,22 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                     KillTimer(hwnd, IDT_WIDGET_PULSE);
                     if (IsWindowVisible(hwnd)) { RepositionWidget(hwnd); PaintWidget(hwnd); }
                 }
+                // Auto-dim: when the pref is on and nothing has moved on the pill for a while,
+                // fade to a quieter alpha until the pointer comes back or traffic resumes.
+                {
+                    const int dimSec = g_autoDimSecA.load();
+                    bool dimTarget = false;
+                    if (dimSec > 0 && IsWindowVisible(hwnd) && !g_widgetHovered && !g_widgetPressed && !g_widgetDragging &&
+                        !g_popupVisible && !WidgetIsAnimating()) {
+                        const ULONGLONG lastAct = std::max<ULONGLONG>((ULONGLONG)g_widgetLastTrafficTick.load(), g_widgetLastHoverTick);
+                        if (lastAct > 0 && GetTickCount64() - lastAct >= (ULONGLONG)dimSec * 1000ULL) dimTarget = true;
+                    }
+                    if (dimTarget != g_widgetDimTarget) {
+                        g_widgetDimTarget = dimTarget;
+                        g_widgetAnimTick = GetTickCount64();
+                        SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
+                    }
+                }
                 return 0;
             }
             if (wParam == IDT_WIDGET_LONGPRESS) {
@@ -13995,8 +15031,9 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_widgetAnimTick = now;
                 bool m1 = StepExp(g_widgetHoverAnim, g_widgetHovered ? 1.0f : 0.0f, 22.0f, dt);
                 bool m2 = StepExp(g_widgetPressAnim, g_widgetPressed ? 1.0f : 0.0f, 28.0f, dt);
+                bool m3 = StepExp(g_widgetDimAnim, g_widgetDimTarget ? 1.0f : 0.0f, 8.0f, dt);
                 PaintWidget(hwnd);
-                if (!m1 && !m2) KillTimer(hwnd, IDT_WIDGET_ANIM);
+                if (!m1 && !m2 && !m3) KillTimer(hwnd, IDT_WIDGET_ANIM);
                 return 0;
             }
             if (wParam == IDT_TOOLTIP_DELAY) {
@@ -14008,28 +15045,63 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             break;
         case WM_ERASEBKGND: return 1;
         case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(hwnd, &ps); PaintWidget(hwnd); EndPaint(hwnd, &ps); return 0; }
-        case WM_MOUSEMOVE:
+        case WM_MOUSEMOVE: {
+            g_widgetLastHoverTick = GetTickCount64();
             if (!g_widgetHovered) {
                 g_widgetHovered = true;
+                g_widgetDimTarget = false;
                 TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
                 TrackMouseEvent(&tme);
                 g_widgetAnimTick = GetTickCount64();
                 SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
                 if (GetSettings().showTooltip && !g_popupVisible) SetTimer(hwnd, IDT_TOOLTIP_DELAY, 380, nullptr);
             }
+            // Drag-to-place: holding the button and moving the pointer slides the pill along the
+            // taskbar. A small threshold keeps ordinary clicks and long-presses intact.
+            if (g_widgetPressed && !g_widgetDragging && !g_widgetLongPressFired && !g_widgetDblReset) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    const int dx = pt.x - g_dragStartPx, dy = pt.y - g_dragStartPy;
+                    if (abs(dx) > 5 || abs(dy) > 5) {
+                        g_widgetDragging = true;
+                        KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
+                        HideCustomTooltip();
+                        SetCapture(hwnd);
+                    }
+                }
+            }
+            if (g_widgetDragging) {
+                POINT pt{};
+                if (GetCursorPos(&pt)) {
+                    g_dragOffsetX = pt.x - g_dragStartPx;
+                    g_dragOffsetY = pt.y - g_dragStartPy;
+                    RepositionWidget(hwnd);
+                }
+            }
             return 0;
+        }
         case WM_MOUSELEAVE:
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
             g_widgetHovered = false; g_widgetPressed = false; g_widgetLongPressFired = false; g_widgetDblReset = false;
             HideCustomTooltip();
+            g_widgetLastHoverTick = GetTickCount64();
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
             return 0;
-        case WM_LBUTTONDOWN:
-            // The click action happens on release so a long-press can be told apart from a click.
+        case WM_LBUTTONDOWN: {
+            // The click action happens on release so a long-press (pause) and a drag (move the
+            // pill) can be told apart from a click.
             HideCustomTooltip(); g_widgetPressed = true; g_widgetLongPressFired = false; g_widgetDblReset = false;
+            g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
+            POINT cp{}; GetCursorPos(&cp);
+            g_dragStartPx = cp.x; g_dragStartPy = cp.y;
+            const Settings cs = GetSettings();
+            g_dragBaseOffX = cs.offsetX; g_dragBaseOffY = cs.offsetY;
+            // A click also wakes the pill from its dimmed state.
+            g_widgetLastHoverTick = GetTickCount64();
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
             SetTimer(hwnd, IDT_WIDGET_LONGPRESS, 600, nullptr);
             return 0;
+        }
         case WM_LBUTTONDBLCLK:
             // Double-click on the pill: forget the dragged dashboard position and size and
             // snap back to the default docked spot (the dashboard stays open if it was open).
@@ -14044,10 +15116,20 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_LBUTTONUP:
             if (g_widgetPressed) {
                 KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
-                const bool longPress = g_widgetLongPressFired, dblReset = g_widgetDblReset;
-                g_widgetLongPressFired = false; g_widgetDblReset = false;
+                const bool longPress = g_widgetLongPressFired, dblReset = g_widgetDblReset, dragged = g_widgetDragging;
+                g_widgetLongPressFired = false; g_widgetDblReset = false; g_widgetDragging = false;
                 g_widgetPressed = false; g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
-                if (!longPress && !dblReset) {
+                if (dragged) {
+                    if (GetCapture() == hwnd) ReleaseCapture();
+                    const double sc = GetScaleForWindow(hwnd) > 0.0 ? GetScaleForWindow(hwnd) : 1.0;
+                    const int ox = ClampInt(g_dragBaseOffX + (int)lround((double)g_dragOffsetX / sc), -2000, 2000);
+                    const int oy = ClampInt(g_dragBaseOffY + (int)lround((double)g_dragOffsetY / sc), -200, 200);
+                    g_dragOffsetX = 0; g_dragOffsetY = 0;
+                    Wh_SetIntValue(L"LiveOffsetX", ox);
+                    Wh_SetIntValue(L"LiveOffsetY", oy);
+                    WhTool_ModSettingsChanged();
+                    RepositionWidget(hwnd);
+                } else if (!longPress && !dblReset) {
                     // A click on the speed-test / ping result flash opens the dashboard on Speed.
                     if (WidgetTestResultFlashActive()) g_openTabOverride = (int)PopupTab::Speed;
                     TogglePopup(hwnd);
@@ -14057,6 +15139,10 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_CAPTURECHANGED:
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
             g_widgetLongPressFired = false; g_widgetDblReset = false;
+            if (g_widgetDragging || g_dragOffsetX || g_dragOffsetY) {
+                g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
+                RepositionWidget(hwnd);
+            }
             if (g_widgetPressed) { g_widgetPressed = false; g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr); }
             return 0;
         case WM_INPUT: {
@@ -14094,6 +15180,11 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case APP_WM_REPOSITION: RepositionWidget(hwnd); return 0;
         case APP_WM_SETTINGS:
             if (!GetSettings().showTooltip) HideCustomTooltip();
+            if (g_autoDimSecA.load() <= 0 && g_widgetDimTarget) {
+                g_widgetDimTarget = false;
+                g_widgetAnimTick = GetTickCount64();
+                SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
+            }
             RepositionWidget(hwnd); PaintWidget(hwnd);
             if (HWND popup = g_hPopup.load()) { UpdatePopupAppearance(popup); InvalidateRect(popup, nullptr, FALSE); }
             return 0;
@@ -14744,6 +15835,7 @@ struct UpdateStatus {
     std::wstring latestVersion;
     std::wstring message;
     std::wstring downloadedPath;
+    std::wstring notes;  // release notes of the offered update (RELEASE-NOTES.txt asset)
 };
 
 static std::mutex g_updateMx;
@@ -14917,22 +16009,26 @@ static void UpdatePostUi() {
     if (HWND popup = g_hPopup.load()) PostMessageW(popup, APP_WM_REFRESH, 0, 0);
 }
 
-static void UpdateSetState(UpdatePhase phase, const std::wstring& latest, const std::wstring& msg, const std::wstring& path) {
+static void UpdateSetState(UpdatePhase phase, const std::wstring& latest, const std::wstring& msg, const std::wstring& path,
+                            const std::wstring& notes = std::wstring()) {
     {
         std::lock_guard<std::mutex> lock(g_updateMx);
         g_updateStatus.phase = phase;
         if (!latest.empty()) g_updateStatus.latestVersion = latest;
         g_updateStatus.message = msg;
         g_updateStatus.downloadedPath = path;
+        if (!notes.empty()) g_updateStatus.notes = notes;
+        else if (phase == UpdatePhase::Checking || phase == UpdatePhase::Failed || phase == UpdatePhase::Idle) g_updateStatus.notes.clear();
     }
     UpdatePostUi();
 }
 
-static UpdatePhase UpdateGetState(std::wstring* latest, std::wstring* msg, std::wstring* path) {
+static UpdatePhase UpdateGetState(std::wstring* latest, std::wstring* msg, std::wstring* path, std::wstring* notes = nullptr) {
     std::lock_guard<std::mutex> lock(g_updateMx);
     if (latest) *latest = g_updateStatus.latestVersion;
     if (msg) *msg = g_updateStatus.message;
     if (path) *path = g_updateStatus.downloadedPath;
+    if (notes) *notes = g_updateStatus.notes;
     return g_updateStatus.phase;
 }
 
@@ -15001,7 +16097,9 @@ static std::wstring UpdateButtonLabel(bool* busyOut, bool* openOut) {
     if (ph == UpdatePhase::Checking) return L"Checking\u2026";
     if (ph == UpdatePhase::Downloading) return L"Downloading\u2026";
     if (ph == UpdatePhase::Applying) return L"Installing\u2026";
-#ifndef TNM_STANDALONE
+#ifdef TNM_STANDALONE
+    if (ph == UpdatePhase::Ready) return L"Restart now";
+#else
     if (open) return L"Show update file";
 #endif
     return L"Check for updates";
@@ -15077,6 +16175,69 @@ static bool UpdateVerifyDownloaded(const std::wstring& path, UpdateEdition ed, s
         if (head.size() < 2 || head[0] != 'M' || head[1] != 'Z') { err = L"the downloaded installer is not valid"; return false; }
     }
     return true;
+}
+
+// ---- SHA-256 of a downloaded file -----------------------------------------
+// bcrypt.dll is loaded at runtime so the mod needs no extra link flag. Lowercase hex out.
+static bool UpdateSha256File(const std::wstring& path, std::string& hexOut, std::wstring& err) {
+    hexOut.clear();
+    HMODULE mod = LoadLibraryW(L"bcrypt.dll");
+    if (!mod) { err = L"SHA-256 is unavailable"; return false; }
+    typedef LONG(WINAPI* OpenAlgFn)(void**, LPCWSTR, LPCWSTR, ULONG);
+    typedef LONG(WINAPI* GetPropFn)(void*, LPCWSTR, unsigned char*, ULONG, ULONG*, ULONG);
+    typedef LONG(WINAPI* CreateHashFn)(void*, void**, unsigned char*, ULONG, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* HashDataFn)(void*, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* FinishHashFn)(void*, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* DestroyHashFn)(void*);
+    typedef LONG(WINAPI* CloseAlgFn)(void*, ULONG);
+    auto openAlg = (OpenAlgFn)(void*)GetProcAddress(mod, "BCryptOpenAlgorithmProvider");
+    auto getProp = (GetPropFn)(void*)GetProcAddress(mod, "BCryptGetProperty");
+    auto createHash = (CreateHashFn)(void*)GetProcAddress(mod, "BCryptCreateHash");
+    auto hashData = (HashDataFn)(void*)GetProcAddress(mod, "BCryptHashData");
+    auto finishHash = (FinishHashFn)(void*)GetProcAddress(mod, "BCryptFinishHash");
+    auto destroyHash = (DestroyHashFn)(void*)GetProcAddress(mod, "BCryptDestroyHash");
+    auto closeAlg = (CloseAlgFn)(void*)GetProcAddress(mod, "BCryptCloseAlgorithmProvider");
+    void* alg = nullptr;
+    void* hash = nullptr;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    bool ok = false;
+    do {
+        if (!openAlg || !getProp || !createHash || !hashData || !finishHash || !destroyHash || !closeAlg) { err = L"SHA-256 is unavailable"; break; }
+        if (openAlg(&alg, L"SHA256", nullptr, 0) < 0 || !alg) { alg = nullptr; err = L"SHA-256 is unavailable"; break; }
+        ULONG objLen = 0, hashLen = 0, got = 0;
+        if (getProp(alg, L"ObjectLength", (unsigned char*)&objLen, sizeof(objLen), &got, 0) < 0 || objLen == 0 || objLen > 8192 ||
+            getProp(alg, L"HashLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
+            err = L"SHA-256 is unavailable";
+            break;
+        }
+        std::vector<unsigned char> obj(objLen);
+        if (createHash(alg, &hash, obj.data(), objLen, nullptr, 0, 0) < 0 || !hash) { hash = nullptr; err = L"SHA-256 is unavailable"; break; }
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) { err = L"could not read the downloaded file"; break; }
+        unsigned char buf[65536];
+        bool readOk = true;
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(file, buf, (DWORD)sizeof(buf), &n, nullptr)) { readOk = false; break; }
+            if (n == 0) break;
+            if (hashData(hash, buf, n, 0) < 0) { readOk = false; err = L"SHA-256 failed"; break; }
+        }
+        if (!readOk) { if (err.empty()) err = L"could not read the downloaded file"; break; }
+        unsigned char digest[64] = {};
+        if (finishHash(hash, digest, hashLen, 0) < 0) { err = L"SHA-256 failed"; break; }
+        static const char* kHex = "0123456789abcdef";
+        hexOut.reserve(hashLen * 2);
+        for (ULONG i = 0; i < hashLen; i++) {
+            hexOut.push_back(kHex[(digest[i] >> 4) & 15]);
+            hexOut.push_back(kHex[digest[i] & 15]);
+        }
+        ok = true;
+    } while (0);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (hash && destroyHash) destroyHash(hash);
+    if (alg && closeAlg) closeAlg(alg, 0);
+    FreeLibrary(mod);
+    return ok;
 }
 
 // ---- WinHTTP ---------------------------------------------------------------
@@ -15240,6 +16401,73 @@ static std::string UpdateNarrowAscii(const std::wstring& w) {
     return s;
 }
 
+static std::wstring UpdateWidenUtf8(const std::string& s) {
+    if (s.empty()) return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return UpdateWidenAscii(s);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+// Parses a SHA256SUMS.txt body ("<64 hex>  <file name>" per line) for one file name.
+static bool UpdateParseChecksumFor(const std::string& sums, const std::string& assetAscii, std::string& hexOut) {
+    hexOut.clear();
+    size_t pos = 0;
+    while (pos <= sums.size()) {
+        size_t eol = sums.find('\n', pos);
+        std::string line = sums.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        if (eol == std::string::npos) pos = sums.size() + 1;
+        else pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.size() < 64 + 3) continue;
+        std::string hex = line.substr(0, 64);
+        bool hexOk = true;
+        for (char c : hex) {
+            if (!isxdigit((unsigned char)c)) { hexOk = false; break; }
+        }
+        if (!hexOk) continue;
+        size_t i = 64;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i < line.size() && line[i] == '*') i++;
+        if (i >= line.size()) continue;
+        std::string name = line.substr(i);
+        const size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        if (UpdateEqualsNoCaseAscii(name, assetAscii)) {
+            for (char& c : hex) c = (char)tolower((unsigned char)c);
+            hexOut = hex;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fetches SHA256SUMS.txt and RELEASE-NOTES.txt for a release tag. Both are optional assets in
+// the sense that the caller decides what a missing one means; the checksum is mandatory.
+static bool UpdateFetchReleaseMeta(const std::string& tag, const std::wstring& assetName, std::string& expectedSha,
+                                   std::wstring& notes, std::wstring& err) {
+    expectedSha.clear();
+    notes.clear();
+    HINTERNET session = UpdateOpenSession();
+    if (!session) { err = L"WinHTTP unavailable"; return false; }
+    std::string sums, nb;
+    std::wstring sumErr, noteErr;
+    const bool haveSums = UpdateHttpGetText(session, UpdateReleaseDownloadUrl(tag, L"SHA256SUMS.txt"), sums, sumErr);
+    if (UpdateHttpGetText(session, UpdateReleaseDownloadUrl(tag, L"RELEASE-NOTES.txt"), nb, noteErr) && !nb.empty()) {
+        notes = UpdateWidenUtf8(nb);
+        if (notes.size() > 4000) notes = notes.substr(0, 4000) + L"\u2026";
+        while (!notes.empty() && (notes.back() == L'\n' || notes.back() == L'\r')) notes.pop_back();
+    }
+    WinHttpCloseHandle(session);
+    if (!haveSums) { err = L"checksum list missing from the release"; return false; }
+    if (!UpdateParseChecksumFor(sums, UpdateNarrowAscii(assetName), expectedSha)) {
+        err = L"no checksum published for " + assetName;
+        return false;
+    }
+    return true;
+}
+
 // Latest release tag via the /releases/latest redirect (no API quota). When something follows
 // the redirect for us (status 200) the releases page body is searched for /releases/tag/.
 static bool UpdateGetLatestTag(std::string& tag, std::wstring& err) {
@@ -15315,6 +16543,7 @@ struct UpdateCheckResult {
     std::wstring latestVersion;
     std::wstring message;
     std::wstring downloadedPath;
+    std::wstring notes;
 };
 
 static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version, const std::wstring& downloaded, UpdateCheckResult& r) {
@@ -15327,21 +16556,18 @@ static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version,
         r.downloadedPath = downloaded;
         UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
                           L"Update " + version + L" downloaded to " + folder + L". Paste tray-network-meter.wh.cpp into Windhawk and recompile.",
-                          false, true);
+                          false, g_notifyUpdatesA.load() != 0);
         return;
     }
 #ifdef TNM_STANDALONE
-    r.phase = UpdatePhase::Applying;
-    r.message = L"Installing update " + version + L"\u2026";
-    UpdateSetState(r.phase, r.latestVersion, r.message, downloaded);
-    if (!TNM_UpdateApply(downloaded)) {
-        r.phase = UpdatePhase::Failed;
-        r.message = L"Could not start the update \u00B7 saved to the update folder";
-        r.downloadedPath = downloaded;
-        UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
-                          L"Update " + version + L" downloaded, but it could not be started. Download it from the releases page.",
-                          true, true);
-    }
+    // Update ready: never restart behind the user's back. The pill keeps running the old
+    // version until they press Restart now (Settings > App updates) or relaunch.
+    r.phase = UpdatePhase::Ready;
+    r.message = L"Update " + version + L" ready \u00B7 restart to install";
+    r.downloadedPath = downloaded;
+    UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
+                      L"Update " + version + L" is ready. Restart now, or install it later from Settings > App updates.",
+                      false, g_notifyUpdatesA.load() != 0);
 #else
     (void)ed;
     (void)version;
@@ -15349,6 +16575,25 @@ static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version,
     (void)r;
 #endif
 }
+
+#ifdef TNM_STANDALONE
+static bool UpdateReadyToInstall() {
+    std::wstring path;
+    return UpdateGetState(nullptr, nullptr, &path) == UpdatePhase::Ready && !path.empty();
+}
+// Standalone: applies the downloaded update that is waiting in the Ready state, then exits.
+static void UpdateInstallReadyNow() {
+    std::wstring latest, msg, path, notes;
+    const UpdatePhase ph = UpdateGetState(&latest, &msg, &path, &notes);
+    if (ph != UpdatePhase::Ready || path.empty()) return;
+    UpdateSetState(UpdatePhase::Applying, latest, L"Installing update " + latest + L"\u2026", path);
+    if (!TNM_UpdateApply(path)) {
+        UpdateSetState(UpdatePhase::Ready, latest, L"Update " + latest + L" ready \u00B7 restart to install", path);
+        UpdateQueueNotify(L"Network Meter \u00B7 update " + latest,
+                          L"Could not start the update. Download it from the releases page.", true, true);
+    }
+}
+#endif
 
 static UpdateCheckResult UpdateRunCheck(UpdateEdition ed, const std::wstring& currentVersion) {
     UpdateCheckResult r;
@@ -15428,6 +16673,30 @@ static UpdateCheckResult UpdateRunCheck(UpdateEdition ed, const std::wstring& cu
         r.message = L"Update download failed \u00B7 " + err;
         return r;
     }
+    // Verify the download against the SHA-256 published with the release before touching it.
+    std::string expectedSha;
+    std::wstring notes, metaErr;
+    if (!UpdateFetchReleaseMeta(tag, assetName, expectedSha, notes, metaErr)) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 " + metaErr;
+        return r;
+    }
+    std::string actualSha;
+    std::wstring shaErr;
+    if (!UpdateSha256File(dest, actualSha, shaErr)) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 " + shaErr;
+        return r;
+    }
+    if (actualSha != expectedSha) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 SHA-256 checksum mismatch (download removed)";
+        return r;
+    }
+    r.notes = notes;
     UpdateApplyDownloaded(ed, latest, dest, r);
     return r;
 }
@@ -15446,7 +16715,8 @@ static void UpdateRunCheckAndPublish(bool manual) {
     UpdateCheckResult r = UpdateRunCheck(ed, cur);
     // An applying result already published its state and asked the host to restart.
     if (r.phase == UpdatePhase::Applying) return;
-    UpdateSetState(r.phase, r.latestVersion, r.message, r.downloadedPath);
+    UpdateSetState(r.phase, r.latestVersion, r.message, r.downloadedPath, r.notes);
+    DiagLog(L"update check (%ls): %ls", manual ? L"manual" : L"auto", r.message.c_str());
     if (r.phase == UpdatePhase::UpToDate) {
         Wh_SetIntValue(L"UpdateLastCheck", (int)UpdateNowUnix());
         Wh_SetStringValue(L"UpdateLatestVersion", r.latestVersion.c_str());
@@ -15458,7 +16728,45 @@ static void UpdateRunCheckAndPublish(bool manual) {
         Wh_SetIntValue(L"UpdateLastCheck", (int)UpdateNowUnix());
         Wh_SetStringValue(L"UpdateLatestVersion", r.latestVersion.c_str());
         Wh_SetStringValue(L"UpdateReadyVersion", r.latestVersion.c_str());
+        // Keep the notes beside the downloaded file so they survive a restart.
+        if (!r.notes.empty()) {
+            const std::wstring notesPath = UpdateDir() + L"\\RELEASE-NOTES.txt";
+            const std::string utf8 = UpdateNarrowAscii(r.notes);
+            HANDLE h = CreateFileW(notesPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD wrote = 0;
+                WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+                CloseHandle(h);
+            }
+        }
     }
+}
+
+static std::wstring UpdateFormatLocalTime(int64_t unixSec) {
+    if (unixSec <= 0) return L"";
+    ULARGE_INTEGER u{};
+    u.QuadPart = (uint64_t)(unixSec + 11644473600LL) * 10000000ULL;
+    FILETIME ft{u.LowPart, u.HighPart}, fl{};
+    if (!FileTimeToLocalFileTime(&ft, &fl)) return L"";
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&fl, &st)) return L"";
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return buf;
+}
+
+// "Last checked 2026-12-20 14:32" (or "Not checked yet").
+static std::wstring UpdateLastCheckedText() {
+    const int64_t ts = (int64_t)Wh_GetIntValue(L"UpdateLastCheck", 0);
+    const std::wstring when = UpdateFormatLocalTime(ts);
+    return when.empty() ? L"Not checked yet" : (L"Last checked " + when);
+}
+
+// Release notes of the offered update, if any (trimmed for display / copied to clipboard).
+static std::wstring UpdateNotesText() {
+    std::wstring notes;
+    UpdateGetState(nullptr, nullptr, nullptr, &notes);
+    return notes;
 }
 
 // Restores a downloaded-but-not-yet-installed update from the previous session (mod: the new
@@ -15471,12 +16779,14 @@ static void UpdateRestoreReady() {
     if (ready.empty()) return;
     if (UpdateCompareVersions(UpdateParseVersion(ready), UpdateParseVersion(UpdateCurrentVersion())) <= 0) return;
     const UpdateEdition ed = UpdateCurrentEdition();
-#ifdef TNM_STANDALONE
-    if (ed != UpdateEdition::Mod) return;
-#endif
     const std::wstring path = UpdateDir() + L"\\" + UpdateAssetName(ed, ready);
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    UpdateSetState(UpdatePhase::Ready, ready, L"Update " + ready + L" downloaded \u00B7 paste it into Windhawk to update", path);
+    std::string nb;
+    std::wstring notes;
+    if (UpdateReadHead(UpdateDir() + L"\\RELEASE-NOTES.txt", 16384, nb) && !nb.empty()) notes = UpdateWidenUtf8(nb);
+    const std::wstring msg = ed == UpdateEdition::Mod ? (L"Update " + ready + L" downloaded \u00B7 paste it into Windhawk to update")
+                                                      : (L"Update " + ready + L" ready \u00B7 restart to install");
+    UpdateSetState(UpdatePhase::Ready, ready, msg, path, notes);
 }
 
 // Updater thread: startup grace, daily automatic checks (when Updates.AutoUpdate is on),

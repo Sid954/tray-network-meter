@@ -29,6 +29,7 @@ struct UpdateStatus {
     std::wstring latestVersion;
     std::wstring message;
     std::wstring downloadedPath;
+    std::wstring notes;  // release notes of the offered update (RELEASE-NOTES.txt asset)
 };
 
 static std::mutex g_updateMx;
@@ -202,22 +203,26 @@ static void UpdatePostUi() {
     if (HWND popup = g_hPopup.load()) PostMessageW(popup, APP_WM_REFRESH, 0, 0);
 }
 
-static void UpdateSetState(UpdatePhase phase, const std::wstring& latest, const std::wstring& msg, const std::wstring& path) {
+static void UpdateSetState(UpdatePhase phase, const std::wstring& latest, const std::wstring& msg, const std::wstring& path,
+                            const std::wstring& notes = std::wstring()) {
     {
         std::lock_guard<std::mutex> lock(g_updateMx);
         g_updateStatus.phase = phase;
         if (!latest.empty()) g_updateStatus.latestVersion = latest;
         g_updateStatus.message = msg;
         g_updateStatus.downloadedPath = path;
+        if (!notes.empty()) g_updateStatus.notes = notes;
+        else if (phase == UpdatePhase::Checking || phase == UpdatePhase::Failed || phase == UpdatePhase::Idle) g_updateStatus.notes.clear();
     }
     UpdatePostUi();
 }
 
-static UpdatePhase UpdateGetState(std::wstring* latest, std::wstring* msg, std::wstring* path) {
+static UpdatePhase UpdateGetState(std::wstring* latest, std::wstring* msg, std::wstring* path, std::wstring* notes = nullptr) {
     std::lock_guard<std::mutex> lock(g_updateMx);
     if (latest) *latest = g_updateStatus.latestVersion;
     if (msg) *msg = g_updateStatus.message;
     if (path) *path = g_updateStatus.downloadedPath;
+    if (notes) *notes = g_updateStatus.notes;
     return g_updateStatus.phase;
 }
 
@@ -286,7 +291,9 @@ static std::wstring UpdateButtonLabel(bool* busyOut, bool* openOut) {
     if (ph == UpdatePhase::Checking) return L"Checking\u2026";
     if (ph == UpdatePhase::Downloading) return L"Downloading\u2026";
     if (ph == UpdatePhase::Applying) return L"Installing\u2026";
-#ifndef TNM_STANDALONE
+#ifdef TNM_STANDALONE
+    if (ph == UpdatePhase::Ready) return L"Restart now";
+#else
     if (open) return L"Show update file";
 #endif
     return L"Check for updates";
@@ -362,6 +369,69 @@ static bool UpdateVerifyDownloaded(const std::wstring& path, UpdateEdition ed, s
         if (head.size() < 2 || head[0] != 'M' || head[1] != 'Z') { err = L"the downloaded installer is not valid"; return false; }
     }
     return true;
+}
+
+// ---- SHA-256 of a downloaded file -----------------------------------------
+// bcrypt.dll is loaded at runtime so the mod needs no extra link flag. Lowercase hex out.
+static bool UpdateSha256File(const std::wstring& path, std::string& hexOut, std::wstring& err) {
+    hexOut.clear();
+    HMODULE mod = LoadLibraryW(L"bcrypt.dll");
+    if (!mod) { err = L"SHA-256 is unavailable"; return false; }
+    typedef LONG(WINAPI* OpenAlgFn)(void**, LPCWSTR, LPCWSTR, ULONG);
+    typedef LONG(WINAPI* GetPropFn)(void*, LPCWSTR, unsigned char*, ULONG, ULONG*, ULONG);
+    typedef LONG(WINAPI* CreateHashFn)(void*, void**, unsigned char*, ULONG, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* HashDataFn)(void*, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* FinishHashFn)(void*, unsigned char*, ULONG, ULONG);
+    typedef LONG(WINAPI* DestroyHashFn)(void*);
+    typedef LONG(WINAPI* CloseAlgFn)(void*, ULONG);
+    auto openAlg = (OpenAlgFn)(void*)GetProcAddress(mod, "BCryptOpenAlgorithmProvider");
+    auto getProp = (GetPropFn)(void*)GetProcAddress(mod, "BCryptGetProperty");
+    auto createHash = (CreateHashFn)(void*)GetProcAddress(mod, "BCryptCreateHash");
+    auto hashData = (HashDataFn)(void*)GetProcAddress(mod, "BCryptHashData");
+    auto finishHash = (FinishHashFn)(void*)GetProcAddress(mod, "BCryptFinishHash");
+    auto destroyHash = (DestroyHashFn)(void*)GetProcAddress(mod, "BCryptDestroyHash");
+    auto closeAlg = (CloseAlgFn)(void*)GetProcAddress(mod, "BCryptCloseAlgorithmProvider");
+    void* alg = nullptr;
+    void* hash = nullptr;
+    HANDLE file = INVALID_HANDLE_VALUE;
+    bool ok = false;
+    do {
+        if (!openAlg || !getProp || !createHash || !hashData || !finishHash || !destroyHash || !closeAlg) { err = L"SHA-256 is unavailable"; break; }
+        if (openAlg(&alg, L"SHA256", nullptr, 0) < 0 || !alg) { alg = nullptr; err = L"SHA-256 is unavailable"; break; }
+        ULONG objLen = 0, hashLen = 0, got = 0;
+        if (getProp(alg, L"ObjectLength", (unsigned char*)&objLen, sizeof(objLen), &got, 0) < 0 || objLen == 0 || objLen > 8192 ||
+            getProp(alg, L"HashLength", (unsigned char*)&hashLen, sizeof(hashLen), &got, 0) < 0 || hashLen == 0 || hashLen > 64) {
+            err = L"SHA-256 is unavailable";
+            break;
+        }
+        std::vector<unsigned char> obj(objLen);
+        if (createHash(alg, &hash, obj.data(), objLen, nullptr, 0, 0) < 0 || !hash) { hash = nullptr; err = L"SHA-256 is unavailable"; break; }
+        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file == INVALID_HANDLE_VALUE) { err = L"could not read the downloaded file"; break; }
+        unsigned char buf[65536];
+        bool readOk = true;
+        for (;;) {
+            DWORD n = 0;
+            if (!ReadFile(file, buf, (DWORD)sizeof(buf), &n, nullptr)) { readOk = false; break; }
+            if (n == 0) break;
+            if (hashData(hash, buf, n, 0) < 0) { readOk = false; err = L"SHA-256 failed"; break; }
+        }
+        if (!readOk) { if (err.empty()) err = L"could not read the downloaded file"; break; }
+        unsigned char digest[64] = {};
+        if (finishHash(hash, digest, hashLen, 0) < 0) { err = L"SHA-256 failed"; break; }
+        static const char* kHex = "0123456789abcdef";
+        hexOut.reserve(hashLen * 2);
+        for (ULONG i = 0; i < hashLen; i++) {
+            hexOut.push_back(kHex[(digest[i] >> 4) & 15]);
+            hexOut.push_back(kHex[digest[i] & 15]);
+        }
+        ok = true;
+    } while (0);
+    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
+    if (hash && destroyHash) destroyHash(hash);
+    if (alg && closeAlg) closeAlg(alg, 0);
+    FreeLibrary(mod);
+    return ok;
 }
 
 // ---- WinHTTP ---------------------------------------------------------------
@@ -525,6 +595,73 @@ static std::string UpdateNarrowAscii(const std::wstring& w) {
     return s;
 }
 
+static std::wstring UpdateWidenUtf8(const std::string& s) {
+    if (s.empty()) return L"";
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    if (n <= 0) return UpdateWidenAscii(s);
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), n);
+    return w;
+}
+
+// Parses a SHA256SUMS.txt body ("<64 hex>  <file name>" per line) for one file name.
+static bool UpdateParseChecksumFor(const std::string& sums, const std::string& assetAscii, std::string& hexOut) {
+    hexOut.clear();
+    size_t pos = 0;
+    while (pos <= sums.size()) {
+        size_t eol = sums.find('\n', pos);
+        std::string line = sums.substr(pos, eol == std::string::npos ? std::string::npos : eol - pos);
+        if (eol == std::string::npos) pos = sums.size() + 1;
+        else pos = eol + 1;
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        if (line.size() < 64 + 3) continue;
+        std::string hex = line.substr(0, 64);
+        bool hexOk = true;
+        for (char c : hex) {
+            if (!isxdigit((unsigned char)c)) { hexOk = false; break; }
+        }
+        if (!hexOk) continue;
+        size_t i = 64;
+        while (i < line.size() && (line[i] == ' ' || line[i] == '\t')) i++;
+        if (i < line.size() && line[i] == '*') i++;
+        if (i >= line.size()) continue;
+        std::string name = line.substr(i);
+        const size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        if (UpdateEqualsNoCaseAscii(name, assetAscii)) {
+            for (char& c : hex) c = (char)tolower((unsigned char)c);
+            hexOut = hex;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fetches SHA256SUMS.txt and RELEASE-NOTES.txt for a release tag. Both are optional assets in
+// the sense that the caller decides what a missing one means; the checksum is mandatory.
+static bool UpdateFetchReleaseMeta(const std::string& tag, const std::wstring& assetName, std::string& expectedSha,
+                                   std::wstring& notes, std::wstring& err) {
+    expectedSha.clear();
+    notes.clear();
+    HINTERNET session = UpdateOpenSession();
+    if (!session) { err = L"WinHTTP unavailable"; return false; }
+    std::string sums, nb;
+    std::wstring sumErr, noteErr;
+    const bool haveSums = UpdateHttpGetText(session, UpdateReleaseDownloadUrl(tag, L"SHA256SUMS.txt"), sums, sumErr);
+    if (UpdateHttpGetText(session, UpdateReleaseDownloadUrl(tag, L"RELEASE-NOTES.txt"), nb, noteErr) && !nb.empty()) {
+        notes = UpdateWidenUtf8(nb);
+        if (notes.size() > 4000) notes = notes.substr(0, 4000) + L"\u2026";
+        while (!notes.empty() && (notes.back() == L'\n' || notes.back() == L'\r')) notes.pop_back();
+    }
+    WinHttpCloseHandle(session);
+    if (!haveSums) { err = L"checksum list missing from the release"; return false; }
+    if (!UpdateParseChecksumFor(sums, UpdateNarrowAscii(assetName), expectedSha)) {
+        err = L"no checksum published for " + assetName;
+        return false;
+    }
+    return true;
+}
+
 // Latest release tag via the /releases/latest redirect (no API quota). When something follows
 // the redirect for us (status 200) the releases page body is searched for /releases/tag/.
 static bool UpdateGetLatestTag(std::string& tag, std::wstring& err) {
@@ -600,6 +737,7 @@ struct UpdateCheckResult {
     std::wstring latestVersion;
     std::wstring message;
     std::wstring downloadedPath;
+    std::wstring notes;
 };
 
 static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version, const std::wstring& downloaded, UpdateCheckResult& r) {
@@ -612,21 +750,18 @@ static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version,
         r.downloadedPath = downloaded;
         UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
                           L"Update " + version + L" downloaded to " + folder + L". Paste tray-network-meter.wh.cpp into Windhawk and recompile.",
-                          false, true);
+                          false, g_notifyUpdatesA.load() != 0);
         return;
     }
 #ifdef TNM_STANDALONE
-    r.phase = UpdatePhase::Applying;
-    r.message = L"Installing update " + version + L"\u2026";
-    UpdateSetState(r.phase, r.latestVersion, r.message, downloaded);
-    if (!TNM_UpdateApply(downloaded)) {
-        r.phase = UpdatePhase::Failed;
-        r.message = L"Could not start the update \u00B7 saved to the update folder";
-        r.downloadedPath = downloaded;
-        UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
-                          L"Update " + version + L" downloaded, but it could not be started. Download it from the releases page.",
-                          true, true);
-    }
+    // Update ready: never restart behind the user's back. The pill keeps running the old
+    // version until they press Restart now (Settings > App updates) or relaunch.
+    r.phase = UpdatePhase::Ready;
+    r.message = L"Update " + version + L" ready \u00B7 restart to install";
+    r.downloadedPath = downloaded;
+    UpdateQueueNotify(L"Network Meter \u00B7 update " + version,
+                      L"Update " + version + L" is ready. Restart now, or install it later from Settings > App updates.",
+                      false, g_notifyUpdatesA.load() != 0);
 #else
     (void)ed;
     (void)version;
@@ -634,6 +769,25 @@ static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version,
     (void)r;
 #endif
 }
+
+#ifdef TNM_STANDALONE
+static bool UpdateReadyToInstall() {
+    std::wstring path;
+    return UpdateGetState(nullptr, nullptr, &path) == UpdatePhase::Ready && !path.empty();
+}
+// Standalone: applies the downloaded update that is waiting in the Ready state, then exits.
+static void UpdateInstallReadyNow() {
+    std::wstring latest, msg, path, notes;
+    const UpdatePhase ph = UpdateGetState(&latest, &msg, &path, &notes);
+    if (ph != UpdatePhase::Ready || path.empty()) return;
+    UpdateSetState(UpdatePhase::Applying, latest, L"Installing update " + latest + L"\u2026", path);
+    if (!TNM_UpdateApply(path)) {
+        UpdateSetState(UpdatePhase::Ready, latest, L"Update " + latest + L" ready \u00B7 restart to install", path);
+        UpdateQueueNotify(L"Network Meter \u00B7 update " + latest,
+                          L"Could not start the update. Download it from the releases page.", true, true);
+    }
+}
+#endif
 
 static UpdateCheckResult UpdateRunCheck(UpdateEdition ed, const std::wstring& currentVersion) {
     UpdateCheckResult r;
@@ -713,6 +867,30 @@ static UpdateCheckResult UpdateRunCheck(UpdateEdition ed, const std::wstring& cu
         r.message = L"Update download failed \u00B7 " + err;
         return r;
     }
+    // Verify the download against the SHA-256 published with the release before touching it.
+    std::string expectedSha;
+    std::wstring notes, metaErr;
+    if (!UpdateFetchReleaseMeta(tag, assetName, expectedSha, notes, metaErr)) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 " + metaErr;
+        return r;
+    }
+    std::string actualSha;
+    std::wstring shaErr;
+    if (!UpdateSha256File(dest, actualSha, shaErr)) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 " + shaErr;
+        return r;
+    }
+    if (actualSha != expectedSha) {
+        DeleteFileW(dest.c_str());
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not verify the update \u00B7 SHA-256 checksum mismatch (download removed)";
+        return r;
+    }
+    r.notes = notes;
     UpdateApplyDownloaded(ed, latest, dest, r);
     return r;
 }
@@ -731,7 +909,8 @@ static void UpdateRunCheckAndPublish(bool manual) {
     UpdateCheckResult r = UpdateRunCheck(ed, cur);
     // An applying result already published its state and asked the host to restart.
     if (r.phase == UpdatePhase::Applying) return;
-    UpdateSetState(r.phase, r.latestVersion, r.message, r.downloadedPath);
+    UpdateSetState(r.phase, r.latestVersion, r.message, r.downloadedPath, r.notes);
+    DiagLog(L"update check (%ls): %ls", manual ? L"manual" : L"auto", r.message.c_str());
     if (r.phase == UpdatePhase::UpToDate) {
         Wh_SetIntValue(L"UpdateLastCheck", (int)UpdateNowUnix());
         Wh_SetStringValue(L"UpdateLatestVersion", r.latestVersion.c_str());
@@ -743,7 +922,45 @@ static void UpdateRunCheckAndPublish(bool manual) {
         Wh_SetIntValue(L"UpdateLastCheck", (int)UpdateNowUnix());
         Wh_SetStringValue(L"UpdateLatestVersion", r.latestVersion.c_str());
         Wh_SetStringValue(L"UpdateReadyVersion", r.latestVersion.c_str());
+        // Keep the notes beside the downloaded file so they survive a restart.
+        if (!r.notes.empty()) {
+            const std::wstring notesPath = UpdateDir() + L"\\RELEASE-NOTES.txt";
+            const std::string utf8 = UpdateNarrowAscii(r.notes);
+            HANDLE h = CreateFileW(notesPath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD wrote = 0;
+                WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+                CloseHandle(h);
+            }
+        }
     }
+}
+
+static std::wstring UpdateFormatLocalTime(int64_t unixSec) {
+    if (unixSec <= 0) return L"";
+    ULARGE_INTEGER u{};
+    u.QuadPart = (uint64_t)(unixSec + 11644473600LL) * 10000000ULL;
+    FILETIME ft{u.LowPart, u.HighPart}, fl{};
+    if (!FileTimeToLocalFileTime(&ft, &fl)) return L"";
+    SYSTEMTIME st{};
+    if (!FileTimeToSystemTime(&fl, &st)) return L"";
+    wchar_t buf[64];
+    swprintf(buf, 64, L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    return buf;
+}
+
+// "Last checked 2026-12-20 14:32" (or "Not checked yet").
+static std::wstring UpdateLastCheckedText() {
+    const int64_t ts = (int64_t)Wh_GetIntValue(L"UpdateLastCheck", 0);
+    const std::wstring when = UpdateFormatLocalTime(ts);
+    return when.empty() ? L"Not checked yet" : (L"Last checked " + when);
+}
+
+// Release notes of the offered update, if any (trimmed for display / copied to clipboard).
+static std::wstring UpdateNotesText() {
+    std::wstring notes;
+    UpdateGetState(nullptr, nullptr, nullptr, &notes);
+    return notes;
 }
 
 // Restores a downloaded-but-not-yet-installed update from the previous session (mod: the new
@@ -756,12 +973,14 @@ static void UpdateRestoreReady() {
     if (ready.empty()) return;
     if (UpdateCompareVersions(UpdateParseVersion(ready), UpdateParseVersion(UpdateCurrentVersion())) <= 0) return;
     const UpdateEdition ed = UpdateCurrentEdition();
-#ifdef TNM_STANDALONE
-    if (ed != UpdateEdition::Mod) return;
-#endif
     const std::wstring path = UpdateDir() + L"\\" + UpdateAssetName(ed, ready);
     if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
-    UpdateSetState(UpdatePhase::Ready, ready, L"Update " + ready + L" downloaded \u00B7 paste it into Windhawk to update", path);
+    std::string nb;
+    std::wstring notes;
+    if (UpdateReadHead(UpdateDir() + L"\\RELEASE-NOTES.txt", 16384, nb) && !nb.empty()) notes = UpdateWidenUtf8(nb);
+    const std::wstring msg = ed == UpdateEdition::Mod ? (L"Update " + ready + L" downloaded \u00B7 paste it into Windhawk to update")
+                                                      : (L"Update " + ready + L" ready \u00B7 restart to install");
+    UpdateSetState(UpdatePhase::Ready, ready, msg, path, notes);
 }
 
 // Updater thread: startup grace, daily automatic checks (when Updates.AutoUpdate is on),

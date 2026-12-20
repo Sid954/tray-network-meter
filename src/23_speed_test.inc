@@ -22,6 +22,7 @@ struct SpeedResult {
     bool canceled = false;
     uint64_t whenUnix = 0;
     double downMbps = 0.0, upMbps = 0.0, latencyMs = 0.0, jitterMs = 0.0;
+    double loadedMs = 0.0;   // ping measured while the download was saturating the link (0 = not measured)
     double downMB = 0.0, upMB = 0.0, seconds = 0.0;
     int connections = 4;
     std::wstring id;  // tester id (one of kSpeedSources); empty for results saved by older builds
@@ -194,12 +195,13 @@ static std::wstring SpeedCleanId(const std::wstring& s) {
     return o;
 }
 
-// Version 2 appends the tester id ("...;canceled;id"); version 1 (older saved values) still parses.
+// Version 2 appends the tester id ("...;canceled;id") and, since v1.3.0, the loaded latency
+// ("...;id;loadedMs"); version 1 and earlier v2 values without the loaded field still parse.
 static std::wstring SerializeSpeedResult(const SpeedResult& r) {
     wchar_t buf[384];
-    swprintf(buf, 384, L"2;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%ls", r.downMbps, r.upMbps, r.latencyMs, r.jitterMs,
+    swprintf(buf, 384, L"2;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%ls;%.2f", r.downMbps, r.upMbps, r.latencyMs, r.jitterMs,
              r.downMB, r.upMB, r.seconds, (unsigned long long)r.whenUnix, ClampInt(r.connections, 1, 8), r.canceled ? 1 : 0,
-             SpeedCleanId(r.id).c_str());
+             SpeedCleanId(r.id).c_str(), std::max(0.0, r.loadedMs));
     return buf;
 }
 
@@ -223,6 +225,7 @@ static bool ParseSpeedResult(const std::wstring& text, SpeedResult& out) {
     r.connections = ClampInt((int)wcstol(f[9].c_str(), nullptr, 10), 1, 8);
     r.canceled = wcstol(f[10].c_str(), nullptr, 10) != 0;
     if (ver == 2 && f.size() >= 12) r.id = SpeedCleanId(f[11]);
+    if (f.size() >= 13) r.loadedMs = std::max(0.0, wcstod(f[12].c_str(), nullptr));
     out = r;
     return true;
 }
@@ -449,15 +452,15 @@ static void SpeedSweepPlan(uint64_t nowUnix, std::vector<int>& toRun, int& skipp
 }
 
 // One line per measured tester:
-// id;downMbps;upMbps;latencyMs;jitterMs;downMB;upMB;seconds;whenUnix;connections;canceled
+// id;downMbps;upMbps;latencyMs;jitterMs;downMB;upMB;seconds;whenUnix;connections;canceled[;loadedMs]
 static std::wstring SerializeTesterResults(const std::vector<SpeedResult>& v) {
     std::wstring out;
     for (const SpeedResult& r : v) {
         if (!r.valid || r.id.empty()) continue;
         wchar_t buf[320];
-        swprintf(buf, 320, L"%ls;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d\n", r.id.c_str(), r.downMbps, r.upMbps, r.latencyMs,
+        swprintf(buf, 320, L"%ls;%.4f;%.4f;%.2f;%.2f;%.3f;%.3f;%.2f;%llu;%d;%d;%.2f\n", r.id.c_str(), r.downMbps, r.upMbps, r.latencyMs,
                  r.jitterMs, r.downMB, r.upMB, r.seconds, (unsigned long long)r.whenUnix, ClampInt(r.connections, 1, 8),
-                 r.canceled ? 1 : 0);
+                 r.canceled ? 1 : 0, std::max(0.0, r.loadedMs));
         out += buf;
     }
     return out;
@@ -481,6 +484,7 @@ static bool ParseTesterResultLine(const std::wstring& line, SpeedResult& out) {
     r.whenUnix = (uint64_t)when;
     r.connections = ClampInt((int)wcstol(f[9].c_str(), nullptr, 10), 1, 8);
     r.canceled = wcstol(f[10].c_str(), nullptr, 10) != 0;
+    if (f.size() >= 12) r.loadedMs = std::max(0.0, wcstod(f[11].c_str(), nullptr));
     r.valid = true;
     out = r;
     return true;
@@ -1104,6 +1108,28 @@ static bool SpeedRunTester(int srcIdx, SpeedResult& res, std::wstring& failNote,
     g_speedPhaseStart.store(dWarmEndTick);
     g_speedPhase.store(SPEED_DOWNLOAD);
     const std::wstring downPath = SpeedDownloadPath(src);
+    // Loaded latency (v1.3.0): a few small probes beside the download workers, started once the
+    // warm-up is over, show how much the round trip grows while the link is saturated.
+    std::atomic<bool> stopProbes{false};
+    double loadedMs = 0.0;
+    std::thread loadedProbe;
+    loadedProbe = std::thread([&]() {
+        const uint64_t startAt = dWarmEndTick + 500;
+        while (!stopProbes.load() && !g_speedCancel.load() && rateUntil.load() == 0 && GetTickCount64() < startAt) Sleep(20);
+        std::vector<double> loadedSamples;
+        for (int attempt = 0; attempt < 6 && (int)loadedSamples.size() < 3 && !stopProbes.load() && !g_speedCancel.load() && rateUntil.load() == 0; attempt++) {
+            if (GetTickCount64() >= dEndTick) break;
+            double lms = 0.0;
+            if (SpeedProbeOnce(connect, latPath.c_str(), rangeOne, false, lms, &rateUntil)) loadedSamples.push_back(lms);
+        }
+        if (!loadedSamples.empty()) {
+            double mean = 0.0, jit = 0.0;
+            SpeedLatencyStats(loadedSamples, mean, jit);
+            loadedMs = mean;
+            std::lock_guard<std::mutex> lock(g_speedMx);
+            g_speedLive.loadedMs = mean;
+        }
+    });
     {
         const uint64_t cap = (uint64_t)kSpeedDownCapBytes;
         std::vector<std::thread> workers;
@@ -1114,6 +1140,9 @@ static bool SpeedRunTester(int srcIdx, SpeedResult& res, std::wstring& failNote,
             });
         for (std::thread& t : workers) t.join();
     }
+    stopProbes.store(true);
+    if (loadedProbe.joinable()) loadedProbe.join();
+    res.loadedMs = loadedMs;
     if (g_speedCancel.load()) return done(false);
     if (rateUntil.load() != 0) { rateLimited(); return done(false); }
     const uint64_t dBytes = downBytes.load();

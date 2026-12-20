@@ -54,15 +54,38 @@ class AppUsageStore {
         }
     }
 
-#ifdef TNM_STANDALONE
-    // Re-reads app_history.dat from disk (used after an explicit Windhawk history import).
+    // Re-reads app_history.dat from disk (used after an explicit import or backup restore).
     void ReloadFromDisk() {
         std::lock_guard<std::mutex> lock(m_mx);
         m_apps.clear();
         m_dirty = false;
         if (!m_path.empty()) LoadLocked();
     }
-#endif
+
+    std::wstring FilePath() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return m_path;
+    }
+    bool HasBackup() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return !m_path.empty() && GetFileAttributesW((m_path + L".bak").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    bool BackupNow() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        SaveLocked();
+        if (GetFileAttributesW(m_path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        return CopyFileW(m_path.c_str(), (m_path + L".bak").c_str(), FALSE) != 0;
+    }
+    bool RestoreBackup() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        if (!RestoreDataFileFromBackup(m_path)) return false;
+        m_apps.clear();
+        m_dirty = false;
+        LoadLocked();
+        return true;
+    }
 
     void UpdateTick(const std::vector<AppLiveSnap>& snaps, int32_t day, int hourOfDay, bool recordHistory) {
         std::lock_guard<std::mutex> lock(m_mx);
@@ -417,6 +440,7 @@ class AppUsageStore {
         BOOL ok = WriteFile(h, buf.data(), (DWORD)buf.size(), &written, nullptr);
         CloseHandle(h);
         if (!ok || written != buf.size()) { DeleteFileW(tmp.c_str()); return false; }
+        BackupDataFileBeforeSave(m_path);
         if (!MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(tmp.c_str());
             return false;
@@ -424,44 +448,58 @@ class AppUsageStore {
         return true;
     }
 
-    void LoadLocked() {
-        HANDLE h = CreateFileW(m_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+    bool LoadFromFileLocked(const std::wstring& path) {
+        m_apps.clear();
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
         LARGE_INTEGER sz{};
         if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 8 || sz.QuadPart > 64LL * 1024 * 1024) {
             CloseHandle(h);
-            return;
+            return false;
         }
         std::vector<BYTE> raw((size_t)sz.QuadPart);
         DWORD got = 0;
         BOOL ok = ReadFile(h, raw.data(), (DWORD)raw.size(), &got, nullptr);
         CloseHandle(h);
-        if (!ok || got != raw.size() || memcmp(raw.data(), "TNA1", 4) != 0) return;
+        if (!ok || got != raw.size() || memcmp(raw.data(), "TNA1", 4) != 0) return false;
 
         const BYTE* p = raw.data() + 4;
         const BYTE* end = raw.data() + raw.size();
         uint32_t count = 0;
-        if (!ReadVal(p, end, count)) return;
+        if (!ReadVal(p, end, count)) { m_apps.clear(); return false; }
         for (uint32_t i = 0; i < count; i++) {
             AppEntry e;
             uint8_t svc = 0;
             uint32_t hc = 0, dc = 0;
             if (!ReadStr(p, end, e.key) || !ReadStr(p, end, e.displayName) ||
                 !ReadStr(p, end, e.subLabel) || !ReadStr(p, end, e.exePath) ||
-                !ReadVal(p, end, svc) || !ReadVal(p, end, hc)) return;
+                !ReadVal(p, end, svc) || !ReadVal(p, end, hc)) { m_apps.clear(); return false; }
             e.isService = svc != 0;
             for (uint32_t k = 0; k < hc; k++) {
                 int64_t hk = 0; Flow f{};
-                if (!ReadVal(p, end, hk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) return;
+                if (!ReadVal(p, end, hk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) { m_apps.clear(); return false; }
                 e.hours[hk] = f;
             }
-            if (!ReadVal(p, end, dc)) return;
+            if (!ReadVal(p, end, dc)) { m_apps.clear(); return false; }
             for (uint32_t k = 0; k < dc; k++) {
                 int32_t dk = 0; Flow f{};
-                if (!ReadVal(p, end, dk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) return;
+                if (!ReadVal(p, end, dk) || !ReadVal(p, end, f.down) || !ReadVal(p, end, f.up)) { m_apps.clear(); return false; }
                 e.days[dk] = f;
             }
             m_apps[e.key] = std::move(e);
+        }
+        return true;
+    }
+
+    void LoadLocked() {
+        if (LoadFromFileLocked(m_path)) return;
+        if (GetFileAttributesW((m_path + L".bak").c_str()) == INVALID_FILE_ATTRIBUTES) { m_apps.clear(); return; }
+        if (LoadFromFileLocked(m_path + L".bak")) {
+            RestoreDataFileFromBackup(m_path);
+            Wh_Log(L"app_history.dat was damaged or missing; restored from app_history.dat.bak");
+            DiagLog(L"app_history.dat was damaged or missing; restored from app_history.dat.bak");
+        } else {
+            m_apps.clear();
         }
     }
 

@@ -36,10 +36,14 @@
   | **Speed** | Built-in download / upload / ping test, regional ping sweep and test history. |
 
 - **Per-app controls** — right-click any app to inspect it, end the task or block it with a Windows Firewall rule.
-- **Data caps** — monthly limits with warning toasts and an optional "cut internet" action.
+- **Data caps** — monthly limits (or a billing cycle starting on the 1st, 5th, 10th or 15th) with warning toasts, a pace forecast and an optional "cut internet" action; **Restore internet connection** in the tray menu re-enables blocked adapters in one click.
+- **Pill placement** — drag the pill to move it, or let it auto-dim when idle; F1 shows all shortcuts.
+- **Metered & battery** — optionally pause tracking on metered connections or on battery.
+- **History backups** — rolling automatic backups with restore-on-corrupt, one-click backup to Downloads, and two-way history migration between the standalone app and the Windhawk mod.
 - **Themes** — Pitch Black (dark) and Coffee White (light), per-monitor DPI aware, crisp on any display.
 - **CSV export** of your history.
-- **Built-in updates** — checks GitHub for a new release and updates the app automatically (can be turned off).
+- **Built-in updates** — checks GitHub for a new release, verifies the download's SHA-256 and updates the app automatically (can be turned off); release notes and a restart prompt in Settings.
+- **Diagnostics & quiet hours** — copy a diagnostics report, optional diagnostics log, per-alert notification switches and quiet hours.
 
 ---
 
@@ -73,7 +77,7 @@ Both use the same pill, dashboard and settings. Pick one:
 | **Runs as** | Its own tray app | Inside the Windows taskbar via Windhawk |
 | **Install** | Run the Setup exe (or the portable exe) | Paste `tray-network-meter.wh.cpp` into Windhawk and compile |
 
-Each keeps its own history. You can import the Windhawk mod's history into the standalone app from **Settings > Startup & data**.
+Each keeps its own history. You can move history between them: **Settings > History & backup** has *Send history to Windhawk mod* in the standalone app and *Import from tray app* in the Windhawk mod.
 
 ---
 
@@ -83,14 +87,14 @@ Download from the [Releases](../../releases/latest) page. The builds are not cod
 
 ### Installer (recommended)
 
-1. Download **`TrayNetworkMeter-Setup-1.2.1.exe`** and run it.
+1. Download **`TrayNetworkMeter-Setup-1.3.0.exe`** and run it.
 2. Choose *Start with Windows* and *Desktop shortcut* if you want them (both on by default) and click **Install**.
 
 No administrator rights needed. Uninstall from **Settings > Apps**.
 
 ### Portable
 
-Download **`TrayNetworkMeter-1.2.1-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
+Download **`TrayNetworkMeter-1.3.0-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
 
 ### Windhawk mod
 
@@ -109,18 +113,20 @@ Download **`TrayNetworkMeter-1.2.1-Portable.exe`**, put it in any folder you can
 | Long press (~0.6 s) | Pause / resume tracking |
 | Hover | Speeds, adapter, Wi-Fi details, today's total, top app |
 
-- Drag the dashboard to move it; double-click the pill to reset its position and size.
+- Drag the pill to move it, and drag the dashboard to move it; double-click the pill to reset its position and size.
+- Press **F1** (or right-click the pill) for the keyboard and mouse shortcut sheet.
+- The Speed tab shows **loaded latency** (ping measured while the download test saturates the link) and has a **Copy result** button.
 - The **Apps** tab uses Windows' network ETW provider. If your account doesn't have access, the tab offers a one-click **Grant Access** button (asks for administrator approval once, then sign out and back in).
 - Data cap alerts appear as Windows toast notifications.
 
 ### Updates
 
-The app checks GitHub for a new release about once a day and updates itself:
+The app checks GitHub for a new release about once a day, verifies the download against the release's `SHA256SUMS.txt` and updates itself:
 
-- **Installer / portable** — downloads the new build and restarts on the new version (done when the app is idle; your data is kept).
+- **Installer / portable** — downloads and verifies the new build, then offers **Restart now** or **Later**; your data is kept.
 - **Windhawk mod** — downloads the new `tray-network-meter.wh.cpp` and shows a notification with where it was saved; paste it into Windhawk and recompile.
 
-**Settings > App updates** has **Check for updates** and an **Automatic updates** switch (turn it off to only check manually). For the Windhawk mod, change *Automatic updates* in Windhawk's mod settings.
+**Settings > App updates** has **Check for updates**, an **Automatic updates** switch, the release notes and when the last check ran. For the Windhawk mod, change *Automatic updates* in Windhawk's mod settings.
 
 ---
 
@@ -140,8 +146,8 @@ Requires Windows 10/11 x64, PowerShell 5.1+, [Windhawk](https://windhawk.net/) (
 ```powershell
 .\build.ps1                    # src\*.inc -> tray-network-meter.wh.cpp (Windhawk mod source)
 .\build_standalone.ps1         # -> dist\TrayNetworkMeter.exe
-.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.2.1-Portable.exe
-.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.2.1.exe
+.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.3.0-Portable.exe
+.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.3.0.exe
 .\release.ps1 -Publish         # build all three and publish a GitHub release (needs gh auth login)
 ```
 

@@ -186,6 +186,82 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
         case SET_ANIM_ENABLED: p.animEnabled = p.animEnabled ? 0 : 1; commit(); return;
         case SET_ANIM_TABS: p.animTabs = p.animTabs ? 0 : 1; commit(); return;
         case SET_CAP_DESKTOP_NOTIFY: p.capDesktopNotify = p.capDesktopNotify ? 0 : 1; commit(); return;
+        case SET_AUTO_DIM: {
+            const int idx = OptionIndex(kAutoDimOptions, 4, p.autoDimSec);
+            p.autoDimSec = kAutoDimOptions[(idx + (hit.part == 1 ? 3 : 1)) % 4];
+            commit();
+            if (HWND w = g_hWidget.load()) PostMessageW(w, APP_WM_SETTINGS, 0, 0);
+            return;
+        }
+        case SET_PAUSE_METERED: p.pauseOnMetered = p.pauseOnMetered ? 0 : 1; commit(); return;
+        case SET_PAUSE_BATTERY: p.pauseOnBattery = p.pauseOnBattery ? 0 : 1; commit(); return;
+        case SET_BILLING_DAY: {
+            const int idx = OptionIndex(kBillingDayOptions, 4, p.billingDay);
+            p.billingDay = kBillingDayOptions[(idx + (hit.part == 1 ? 3 : 1)) % 4];
+            commit();
+            return;
+        }
+        case SET_NOTIFY_UPDATES: p.notifyUpdates = p.notifyUpdates ? 0 : 1; commit(); return;
+        case SET_QUIET_ENABLED: p.quietEnabled = p.quietEnabled ? 0 : 1; commit(); return;
+        case SET_QUIET_FROM: case SET_QUIET_TO: {
+            const int idx = QuietTimeIndex(r.target == SET_QUIET_FROM ? p.quietStart : p.quietEnd);
+            const int next = (idx + (hit.part == 1 ? 47 : 1)) % 48;
+            if (r.target == SET_QUIET_FROM) p.quietStart = kQuietTimeOptions[next];
+            else p.quietEnd = kQuietTimeOptions[next];
+            commit();
+            return;
+        }
+        case SET_DIAG_LOG: p.diagLog = p.diagLog ? 0 : 1; commit(); return;
+        case SET_COPY_DIAG: {
+            const std::wstring diag = BuildDiagnosticsText();
+            if (CopyTextToClipboard(hwnd, diag)) TriggerToast(hwnd, L"Diagnostics copied to clipboard");
+            else TriggerToast(hwnd, L"Could not copy diagnostics", false);
+            return;
+        }
+        case SET_DATA_BACKUP: {
+            std::wstring folder, name;
+            if (ExportDataArchive(&folder, &name)) { DiagLog(L"backup archive saved: %ls", name.c_str()); TriggerToast(hwnd, L"Backup saved to Downloads\\" + name, true, 6.0f); }
+            else { DiagLog(L"backup archive failed"); TriggerToast(hwnd, L"Nothing to back up yet or Downloads is not writable", false, 6.0f); }
+            return;
+        }
+        case SET_DATA_RESTORE: {
+            if (r.disabled) return;
+            if (RestoreDataBackupAll()) { DiagLog(L"history restored from automatic backup"); TriggerToast(hwnd, L"History restored from automatic backup"); }
+            else { DiagLog(L"backup restore failed"); TriggerToast(hwnd, L"Could not restore the backup", false, 6.0f); }
+            return;
+        }
+#ifndef TNM_STANDALONE
+        case SET_IMPORT_FROM_APP: {
+            const std::wstring local = LocalAppDataDir();
+            std::vector<std::wstring> cands;
+            cands.push_back(WindhawkExchangeDir());
+            if (!local.empty()) {
+                cands.push_back(local + L"\\TrayNetworkMeter\\data");
+                cands.push_back(local + L"\\TrayNetworkMeter");
+            }
+            const std::wstring dir = FindHistoryFolder(cands);
+            const int imported = dir.empty() ? 0 : ImportHistoryFromFolder(dir);
+            DiagLog(L"import from tray app: %ls (result=%d)", dir.empty() ? L"no folder" : dir.c_str(), imported);
+            if (imported) {
+                TriggerToast(hwnd, (imported == 3 ? L"History and app history imported from the tray app" : (imported & 1 ? L"History imported from the tray app" : L"App history imported from the tray app")), true, 6.0f);
+                StartPopupAnim(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            } else {
+                TriggerToast(hwnd, L"No history from the tray app found \u00B7 use Send history to Windhawk mod in the app first", false, 7.0f);
+            }
+            return;
+        }
+#else
+        case SET_SEND_TO_MOD: {
+            std::wstring dir;
+            const int sent = SendHistoryToWindhawkStaging(&dir);
+            DiagLog(L"stage history for Windhawk: %ls (result=%d)", dir.empty() ? L"failed" : dir.c_str(), sent);
+            if (sent == 3) TriggerToast(hwnd, L"History staged for the Windhawk mod \u00B7 import it in the mod's Settings", true, 6.0f);
+            else if (sent) TriggerToast(hwnd, L"Part of the history was staged \u00B7 import it in the mod's Settings", true, 6.0f);
+            else TriggerToast(hwnd, L"No history to send yet", false, 6.0f);
+            return;
+        }
+#endif
         case SET_START_TAB: p.startTab = (ClampInt(p.startTab, 0, 5) + (hit.part == 1 ? 5 : 1)) % 6; commit(); return;
         case SET_UPDATE_INTERVAL:
             p.updateIntervalMs = kUpdateIntervalOptions[(OptionIndex(kUpdateIntervalOptions, 5, p.updateIntervalMs) + (hit.part == 1 ? 4 : 1)) % 5];
@@ -227,6 +303,13 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
 #endif
         case SET_CHECK_UPDATE: {
             if (r.disabled) return;
+#ifdef TNM_STANDALONE
+            if (UpdateReadyToInstall()) {
+                UpdateInstallReadyNow();
+                InvalidateRect(hwnd, nullptr, FALSE);
+                return;
+            }
+#endif
             bool openReady = false;
             UpdateButtonLabel(nullptr, &openReady);
             if (openReady) {
@@ -237,6 +320,12 @@ static void HandleSettingsHit(HWND hwnd, const PopupLayout& L, const SettingsLay
                 StartPopupAnim(hwnd);
                 InvalidateRect(hwnd, nullptr, FALSE);
             }
+            return;
+        }
+        case SET_UPDATE_NOTES: {
+            const std::wstring notes = UpdateNotesText();
+            if (!notes.empty() && CopyTextToClipboard(hwnd, notes)) TriggerToast(hwnd, L"Release notes copied");
+            else if (!notes.empty()) TriggerToast(hwnd, L"Could not copy the release notes", false);
             return;
         }
         case SET_RULE_REMOVE:

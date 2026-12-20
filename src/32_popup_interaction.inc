@@ -53,6 +53,7 @@ static HitId PopupHitTest(const PopupLayout& L, const POINT& pt) {
         if (HitRect(L.speedSub1, pt)) return HIT_SPEED_SUB_1;
         if (HitRect(L.speedSub2, pt)) return HIT_SPEED_SUB_2;
         if (HitRect(L.speedHistClear, pt)) return HIT_SPEED_HIST_CLEAR;
+        if (HitRect(L.speedShareBtn, pt)) return HIT_SPEED_SHARE;
         // Tester rows are hit-tested through the same fastest-first order they are drawn in;
         // the ping list rows are display-only.
         if (g_speedSubView == 0 && HitRect(L.speedView, pt)) {

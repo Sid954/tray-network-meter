@@ -62,6 +62,14 @@ static void LoadSettings() {
     s.gap = ClampInt(Wh_GetIntSetting(L"Placement.Gap"), 0, 120);
     s.offsetX = ClampInt(Wh_GetIntSetting(L"Placement.OffsetX"), -2000, 2000);
     s.offsetY = ClampInt(Wh_GetIntSetting(L"Placement.OffsetY"), -200, 200);
+    {
+        // v1.3.0: the pill can be dragged along the taskbar; the committed offset wins over the
+        // schema value until the Placement sliders are moved again or placement is reset.
+        const int lx = Wh_GetIntValue(L"LiveOffsetX", INT_MIN);
+        const int ly = Wh_GetIntValue(L"LiveOffsetY", INT_MIN);
+        if (lx != INT_MIN && lx >= -2000 && lx <= 2000) s.offsetX = lx;
+        if (ly != INT_MIN && ly >= -200 && ly <= 200) s.offsetY = ly;
+    }
 
     std::wstring layoutStr = ReadStringSetting(L"Widget.Layout");
     WCHAR prevLayout[64] = {};

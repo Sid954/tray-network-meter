@@ -20,7 +20,7 @@
 #define WH_MOD_ID L"local@tray-network-meter"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.2.1"
+#define WH_MOD_VERSION L"1.3.0"
 #endif
 
 #include "tnm_shim.h"
@@ -45,6 +45,9 @@ static const int kTrayCmdPause = 4002;
 static const int kTrayCmdPill = 4003;
 static const int kTrayCmdSettings = 4004;
 static const int kTrayCmdExit = 4005;
+static const int kTrayCmdWhatsUsing = 4006;
+static const int kTrayCmdRestoreNet = 4007;
+static const int kTrayCmdShortcuts = 4008;
 
 static std::atomic<HWND> g_hostHwnd{nullptr};
 static std::atomic<bool> g_trayWantVisible{false};
@@ -131,6 +134,9 @@ static void TrayShowMenu(HWND host) {
     AppendMenuW(menu, MF_STRING, kTrayCmdPause, g_paused.load() ? L"Resume tracking" : L"Pause tracking");
     AppendMenuW(menu, MF_STRING, kTrayCmdPill, g_hiddenByUser.load() ? L"Show pill" : L"Hide pill");
     AppendMenuW(menu, MF_STRING, kTrayCmdSettings, L"Settings\u2026");
+    AppendMenuW(menu, MF_STRING, kTrayCmdWhatsUsing, L"What's using bandwidth?");
+    if (!ListBlockedAdapters().empty()) AppendMenuW(menu, MF_STRING, kTrayCmdRestoreNet, L"Restore internet connection");
+    AppendMenuW(menu, MF_STRING, kTrayCmdShortcuts, L"Keyboard shortcuts\tF1");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, kTrayCmdExit, L"Exit");
     POINT pt{};
@@ -144,6 +150,9 @@ static void TrayShowMenu(HWND host) {
         case kTrayCmdPause: TNM_SafeTogglePause(); break;
         case kTrayCmdPill: TNM_ShowPill(g_hiddenByUser.load()); break;
         case kTrayCmdSettings: TNM_OpenDashboard(true); break;
+        case kTrayCmdWhatsUsing: OpenWhatsUsingBandwidth(); break;
+        case kTrayCmdRestoreNet: RestoreBlockedAdaptersAsync(g_hPopup.load()); break;
+        case kTrayCmdShortcuts: OpenShortcutsOverlay(); break;
         case kTrayCmdExit: TNM_RequestExit(); break;
         default: break;
     }

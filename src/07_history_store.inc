@@ -34,6 +34,49 @@ static int RingSlot(int64_t key, int size) {
     return (int)r;
 }
 
+// v1.3.0: rolling backup of a data file (<file>.bak). The previous good file is copied aside at
+// most once an hour before a save replaces it; a damaged main file is restored from it on load.
+static bool DataFileBackupIsStale(const std::wstring& path, DWORD maxAgeSecs) {
+    WIN32_FILE_ATTRIBUTE_DATA bak{};
+    if (!GetFileAttributesExW((path + L".bak").c_str(), GetFileExInfoStandard, &bak)) return true;
+    FILETIME ft{};
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER a{}, b{};
+    a.LowPart = ft.dwLowDateTime; a.HighPart = ft.dwHighDateTime;
+    b.LowPart = bak.ftLastWriteTime.dwLowDateTime; b.HighPart = bak.ftLastWriteTime.dwHighDateTime;
+    if (a.QuadPart < b.QuadPart) return true;
+    return (a.QuadPart - b.QuadPart) / 10000000ULL >= maxAgeSecs;
+}
+
+static void BackupDataFileBeforeSave(const std::wstring& path) {
+    if (path.empty()) return;
+    if (!DataFileBackupIsStale(path, 3600)) return;
+    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+}
+
+static bool RestoreDataFileFromBackup(const std::wstring& path) {
+    if (path.empty()) return false;
+    const std::wstring bak = path + L".bak";
+    if (GetFileAttributesW(bak.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const std::wstring tmp = path + L".restore.tmp";
+    if (!CopyFileW(bak.c_str(), tmp.c_str(), FALSE)) return false;
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+}
+
+// Copies a data file into a backup folder (creating it) and returns false when there is nothing
+// to copy or the write fails.
+static bool CopyDataFileToFolder(const std::wstring& src, const std::wstring& folder) {
+    if (GetFileAttributesW(src.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    const size_t slash = src.find_last_of(L"\\/");
+    const std::wstring name = slash == std::wstring::npos ? src : src.substr(slash + 1);
+    return CopyFileW(src.c_str(), (folder + L"\\" + name).c_str(), FALSE) != 0;
+}
+
 class HistoryStore {
    public:
     void Init() {
@@ -47,15 +90,41 @@ class HistoryStore {
         }
     }
 
-#ifdef TNM_STANDALONE
-    // Re-reads history.dat from disk (used after an explicit Windhawk history import).
+    // Re-reads history.dat from disk (used after an explicit import or backup restore).
     void ReloadFromDisk() {
         std::lock_guard<std::mutex> lock(m_mx);
         m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
         m_dirty = false;
         if (!m_path.empty()) LoadLocked();
     }
-#endif
+
+    std::wstring FilePath() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return m_path;
+    }
+    bool HasBackup() const {
+        std::lock_guard<std::mutex> lock(m_mx);
+        return !m_path.empty() && GetFileAttributesW((m_path + L".bak").c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    // Writes the live store to disk first so the backup is never older than the data, then copies
+    // the current history.dat over history.dat.bak. Returns true when the backup exists after.
+    bool BackupNow() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        SaveLocked();
+        if (GetFileAttributesW(m_path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        return CopyFileW(m_path.c_str(), (m_path + L".bak").c_str(), FALSE) != 0;
+    }
+    // Replaces history.dat with history.dat.bak and reloads it into memory.
+    bool RestoreBackup() {
+        std::lock_guard<std::mutex> lock(m_mx);
+        if (m_path.empty()) return false;
+        if (!RestoreDataFileFromBackup(m_path)) return false;
+        m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+        m_dirty = false;
+        LoadLocked();
+        return true;
+    }
 
     void AddSample(int32_t day, int minuteOfDay, uint64_t down, uint64_t up) {
         if (down == 0 && up == 0) return;
@@ -278,6 +347,7 @@ class HistoryStore {
                   WriteAll(h, m_hourPeak.data(), sizeof(RingEntry) * m_hourPeak.size());
         CloseHandle(h);
         if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+        BackupDataFileBeforeSave(m_path);
         if (!MoveFileExW(tmp.c_str(), m_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             DeleteFileW(tmp.c_str());
             return false;
@@ -309,16 +379,17 @@ class HistoryStore {
         return true;
     }
 
-    void LoadLocked() {
-        HANDLE h = CreateFileW(m_path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
+    bool LoadFromFileLocked(const std::wstring& path) {
+        m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
         HistoryFileHeader header{};
         bool ok = ReadAll(h, &header, sizeof(header));
         if (!ok || memcmp(header.magic, "TNM1", 4) != 0 || header.version != 1 ||
             header.minuteSlots != kMinuteSlots || header.fiveSlots != kFiveMinSlots ||
             header.hourSlots != kHourSlots || header.daySlots != kDaySlots) {
             CloseHandle(h);
-            return;
+            return false;
         }
         ok = ReadAll(h, m_minute.data(), sizeof(RingEntry) * m_minute.size()) &&
              ReadAll(h, m_five.data(), sizeof(RingEntry) * m_five.size()) &&
@@ -328,10 +399,28 @@ class HistoryStore {
         // using the hourly average until new peaks are recorded.
         if (ok && header.reserved == 2) ok = ReadAll(h, m_hourPeak.data(), sizeof(RingEntry) * m_hourPeak.size());
         CloseHandle(h);
-        if (!ok) { m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {}; return; }
+        if (!ok) { m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {}; return false; }
         int32_t today = LocalDayNow();
         for (RingEntry& e : m_day) {
             if (e.key != INT64_MIN && (e.key > today + 2 || e.key < today - 4000)) e = RingEntry{};
+        }
+        return true;
+    }
+
+    void LoadLocked() {
+        if (LoadFromFileLocked(m_path)) return;
+        // v1.3.0: a missing, truncated or damaged history.dat falls back to the rolling backup
+        // and puts the restored file back in place so the next save carries on from it.
+        if (GetFileAttributesW((m_path + L".bak").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
+            return;
+        }
+        if (LoadFromFileLocked(m_path + L".bak")) {
+            RestoreDataFileFromBackup(m_path);
+            Wh_Log(L"history.dat was damaged or missing; restored from history.dat.bak");
+            DiagLog(L"history.dat was damaged or missing; restored from history.dat.bak");
+        } else {
+            m_minute = {}; m_five = {}; m_hour = {}; m_hourPeak = {}; m_day = {};
         }
     }
 

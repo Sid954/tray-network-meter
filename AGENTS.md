@@ -1,13 +1,14 @@
 # Tray Network Meter — project guide
 
 ## What this is
-A Windhawk tray mod (and, from the same source, a standalone `TrayNetworkMeter.exe` v1.2.1)
+A Windhawk tray mod (and, from the same source, a standalone `TrayNetworkMeter.exe` v1.3.0)
 that shows live network speed in the taskbar (pill widget) plus a GDI+ dashboard popup with
 five tabs: **Today | Apps | Daily | Monthly | Speed**, a Settings page, and a tray tooltip.
 
-Multi-file project: the shared source lives in `src/` as 39 numbered section files
-(`src\00_mod_header.inc` … `src\38_updater.inc`, UTF-8 **without BOM**, mixed line
-endings), one file per section in load order. Edit `src\*.inc`, then run `.\build.ps1` to
+Multi-file project: the shared source lives in `src/` as 41 numbered section files
+(`src\00_mod_header.inc` … `src\38_updater.inc`, plus `src\09b_data_backup.inc` and
+`src\13b_diagnostics.inc`; UTF-8 **without BOM**, mixed line endings), one file per section
+in load order (PowerShell sorts `09b` before `09_`, `13b` after `10`). Edit `src\*.inc`, then run `.\build.ps1` to
 amalgamate them byte-for-byte into the single Windhawk source `tray-network-meter.wh.cpp`
 (Windhawk only accepts one file; that output is what the harness, probe and Windhawk use —
 never edit it by hand).
@@ -31,7 +32,7 @@ overrides the default Windhawk clang path).
 
 Packaging replaces the old script installer (`install.ps1` / `uninstall.ps1`, removed):
 - `installer\TrayNetworkMeter.iss` + `installer\make_installer.ps1` build the per-user Inno
-  Setup 6 installer `dist\TrayNetworkMeter-Setup-1.2.1.exe`. AppId
+  Setup 6 installer `dist\TrayNetworkMeter-Setup-1.3.0.exe`. AppId
   `{{8E5B6C1D-2F4A-4C7B-9D3E-5A6F7B8C9D01}`, `PrivilegesRequired=lowest`, installs to
   `%LOCALAPPDATA%\Programs\TrayNetworkMeter\`, tasks `autostart` (HKCU `Run`, delete on
   uninstall) + `desktopicon`, Start Menu icon always, `LICENSE` next to the exe. Setup asks a
@@ -39,7 +40,7 @@ Packaging replaces the old script installer (`install.ps1` / `uninstall.ps1`, re
   the `Local\TrayNetworkMeter-single` mutex (up to 10 s) before install/uninstall. User data
   in `%LOCALAPPDATA%\TrayNetworkMeter\` is never touched.
 - `packaging\portable_stub.cpp` + `packaging\make_portable.ps1` build the self-extracting
-  portable `dist\TrayNetworkMeter-1.2.1-Portable.exe`. It embeds `TrayNetworkMeter.exe`,
+  portable `dist\TrayNetworkMeter-1.3.0-Portable.exe`. It embeds `TrayNetworkMeter.exe`,
   `LICENSE` and a short `README.txt` as `RT_RCDATA` 101/102/103 and the app icon/version
   info; on launch it extracts to `<own folder>\<own stem>\`, writes the `portable` marker and
   starts the exe. A `portable` file next to the exe makes `StorageDir()` return `.\data`

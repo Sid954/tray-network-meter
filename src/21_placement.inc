@@ -22,7 +22,8 @@ static bool ComputeWidgetPosition(HWND hwnd, int* outX, int* outY, int* outW, in
     double scale = GetScaleForWindow(tb.taskbar);
     const RECT& tbr = tb.rect, &tr = tb.trayRect;
     const bool horizontal = tb.edge == TaskbarEdge::Bottom || tb.edge == TaskbarEdge::Top;
-    const int gap = (int)lround(s.gap * scale), ox = (int)lround(s.offsetX * scale), oy = (int)lround(s.offsetY * scale);
+    const int gap = (int)lround(s.gap * scale), ox = (int)lround(s.offsetX * scale) + g_dragOffsetX,
+              oy = (int)lround(s.offsetY * scale) + g_dragOffsetY;
     int allowedLeft = (int)tbr.left + (int)lround(2 * scale);
     if (tb.rebar && tb.rebarRect.right > tb.rebarRect.left) allowedLeft = std::max(allowedLeft, (int)tb.rebarRect.right + (int)lround(4 * scale));
     if (tb.start && tb.startRect.right > tb.startRect.left && tb.startRect.right < tr.left) allowedLeft = std::max(allowedLeft, (int)tb.startRect.right + (int)lround(4 * scale));

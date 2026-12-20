@@ -89,6 +89,7 @@ static std::vector<KbTarget> CollectKbTargets(const PopupLayout& L, const Settin
         add(HIT_SPEED_CONN_L, L.speedConnL);
         add(HIT_SPEED_CONN_R, L.speedConnR);
         if (g_speedSubView == 2) add(HIT_SPEED_HIST_CLEAR, L.speedHistClear);
+        add(HIT_SPEED_SHARE, L.speedShareBtn);
     }
     return t;
 }

@@ -10,7 +10,7 @@
 #   tray-network-meter.wh.cpp             Windhawk mod source
 #   TrayNetworkMeter.exe                  raw standalone exe (not published, used as input)
 param(
-    [string]$Version = "1.2.1",
+    [string]$Version = "1.3.0",
     [switch]$Publish,
     [switch]$SkipBuild
 )
@@ -40,10 +40,21 @@ if (-not (Test-Path -LiteralPath $mod)) { throw "Mod source not found: $mod (run
 Copy-Item -LiteralPath $mod -Destination $modOut -Force
 
 $assets = @($setup, $portable, $modOut)
+$sumsPath = Join-Path $dist "SHA256SUMS.txt"
+$notesAsset = Join-Path $dist "RELEASE-NOTES.txt"
+$sumLines = @()
 foreach ($f in $assets) {
     $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $f).Hash.ToLower()
     "{0}  {1} bytes  sha256 {2}" -f (Split-Path -Leaf $f), (Get-Item -LiteralPath $f).Length, $h
+    $sumLines += ("{0}  {1}" -f $h, (Split-Path -Leaf $f))
 }
+# SHA256SUMS.txt is verified by the built-in updater before anything is installed;
+# RELEASE-NOTES.txt is shown in Settings > App updates after an update check.
+[System.IO.File]::WriteAllText($sumsPath, (($sumLines -join "`n") + "`n"), (New-Object System.Text.UTF8Encoding($false)))
+Copy-Item -LiteralPath $notes -Destination $notesAsset -Force
+$assets += @($sumsPath, $notesAsset)
+# winget manifest templates for this release (dist\winget\, optional: submit as a PR to winget-pkgs)
+& "$root\packaging\winget\make_winget.ps1" -Version $Version -Setup $setup -OutDir (Join-Path $dist "winget")
 
 if ($Publish) {
     # Windows PowerShell 5.1 turns native stderr into a terminating error while

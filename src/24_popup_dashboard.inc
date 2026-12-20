@@ -32,7 +32,8 @@ enum HitId {
     HIT_MONTHLY_PREV = 59, HIT_MONTHLY_NEXT = 60,  // month navigator on Monthly > Top Apps
     HIT_SPEED_SUB_2 = 61, HIT_SPEED_HIST_CLEAR = 62,  // "History" view and its Clear button
     HIT_APP_TREND_7 = 64, HIT_APP_TREND_30 = 65,  // inspector trend range: last 7 / last 30 days
-    HIT_COUNT = 66
+    HIT_SPEED_SHARE = 66,                         // v1.3.0: Copy result button on the Speed tab
+    HIT_COUNT = 67
 };
 
 struct AnimState {
@@ -167,6 +168,8 @@ static int AppLimitIndex(int limit) {
 }
 static std::wstring g_selectedAppKey;
 static bool g_showSettings = false;   // Settings page replaces the tab content while true
+static bool g_showShortcuts = false;  // v1.3.0: F1 shortcut sheet overlay
+static bool g_showWelcome = false;    // v1.3.0: first-run welcome card overlay
 static int g_setEdit = -1;            // -1 none, -2 search box, otherwise an edit field code
 static std::wstring g_setEditBuf;     // text being typed in the focused field
 static std::wstring g_setSearch;      // settings search query
@@ -362,7 +365,7 @@ struct PopupLayout {
     std::vector<AppRowView> monthlyApps;
 
     // Speed test: headline cards, control row, and one scrollable card with tester + region rows
-    RectF speedStats[3], speedCard, speedView, speedRunBtn, speedAllBtn, speedPingBtn, speedConnOuter, speedConnL, speedConnR;
+    RectF speedStats[3], speedCard, speedView, speedRunBtn, speedAllBtn, speedPingBtn, speedConnOuter, speedConnL, speedConnR, speedShareBtn;
     RectF speedHistClear;  // "Clear history" button on the History sub-view
     RectF speedSubOuter, speedSub0, speedSub1, speedSub2;  // "Speed testers | Ping testers | History" switch
     REAL speedTesterRowH = 0, speedRegionRowH = 0, speedHeaderH = 0, speedContentH = 0, speedHistoryChartH = 0;
@@ -662,21 +665,26 @@ static PopupLayout BuildPopupLayoutFor(REAL W, REAL H, REAL s, int tabOverride =
         const REAL runW = 92.0f * s * tz, allW = 88.0f * s * tz, pingW = 82.0f * s * tz, clearW = 104.0f * s * tz;
         // Hidden controls get an empty rect so they neither draw nor hit-test in the other sub-tab.
         L.speedRunBtn = L.speedAllBtn = L.speedPingBtn = L.speedHistClear = RectF(0, 0, 0, 0);
-        L.speedConnOuter = L.speedConnL = L.speedConnR = RectF(0, 0, 0, 0);
+        L.speedConnOuter = L.speedConnL = L.speedConnR = L.speedShareBtn = RectF(0, 0, 0, 0);
+        const REAL shareW = 92.0f * s * tz;
         if (g_speedSubView == 1) {
             L.speedPingBtn = RectF(m, y, pingW, ctlH);
             if (g_speedRunning.load()) L.speedRunBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, runW, ctlH);
+            L.speedShareBtn = RectF(L.speedPingBtn.GetRight() + ctlGap, y, shareW, ctlH);
         } else if (g_speedSubView == 2) {
             // History: Run test starts a measurement of the selected tester; Clear history wipes the log.
             L.speedRunBtn = RectF(m, y, runW, ctlH);
             L.speedHistClear = RectF(L.speedRunBtn.GetRight() + ctlGap, y, clearW, ctlH);
+            L.speedShareBtn = RectF(L.speedHistClear.GetRight() + ctlGap, y, shareW, ctlH);
         } else {
             L.speedRunBtn = RectF(m, y, runW, ctlH);
             L.speedAllBtn = RectF(L.speedRunBtn.GetRight() + ctlGap, y, allW, ctlH);
-            REAL connW = std::min<REAL>(184.0f * s * tz, std::max<REAL>(104.0f * s, W - m - (L.speedAllBtn.GetRight() + 10.0f * s)));
+            L.speedShareBtn = RectF(L.speedAllBtn.GetRight() + ctlGap, y, shareW, ctlH);
+            REAL connW = std::min<REAL>(184.0f * s * tz, std::max<REAL>(104.0f * s, W - m - (L.speedShareBtn.GetRight() + 10.0f * s)));
             L.speedConnOuter = RectF(W - m - connW, y, connW, ctlH);
             L.speedConnL = RectF(L.speedConnOuter.X + 2.0f * s, y + 2.0f * s, 28.0f * s, ctlH - 4.0f * s);
             L.speedConnR = RectF(L.speedConnOuter.GetRight() - 30.0f * s, y + 2.0f * s, 28.0f * s, ctlH - 4.0f * s);
+            if (L.speedShareBtn.GetRight() + 12.0f * s > L.speedConnOuter.X) L.speedShareBtn = RectF(0, 0, 0, 0);
         }
         y += ctlH + gap;
         L.speedCard = RectF(m, y, cw, std::max<REAL>(96.0f * s, L.contentBottom - y));

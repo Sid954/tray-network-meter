@@ -115,7 +115,7 @@ static WidgetView BuildWidgetView(const Settings& s, WidgetKind kind, double sca
     bool showDown = s.showDownload, showUp = s.showUpload;
     if (!showDown && !showUp) showDown = showUp = true;
     LiveInfo live = GetLiveInfo();
-    const bool paused = g_paused.load();
+    const bool paused = g_paused.load() || g_envPauseReasonA.load() != 0;
     const ULONGLONG now = GetTickCount64();
 
     // Fixed-width speed field: reserve room for the widest number and the widest unit label
@@ -335,6 +335,16 @@ static bool g_widgetDblReset = false;        // double-click already reset place
 static float g_widgetHoverAnim = 0.0f;
 static float g_widgetPressAnim = 0.0f;
 static ULONGLONG g_widgetAnimTick = 0;
+// v1.3.0 auto-dim: 0 = full brightness, 1 = dimmed while the pill is idle (no traffic, no hover).
+static float g_widgetDimAnim = 0.0f;
+static bool g_widgetDimTarget = false;
+static ULONGLONG g_widgetLastHoverTick = 0;
+static bool g_widgetDragging = false;
+// Drag-to-place: cursor movement while the button is held moves the pill; the offset is committed
+// to LiveOffsetX/Y (pixels) when the button is released.
+static int g_dragStartPx = 0, g_dragStartPy = 0, g_dragOffsetX = 0, g_dragOffsetY = 0;
+static int g_dragBaseOffX = 0, g_dragBaseOffY = 0;
+// Pointer events of the pill that are currently held (hover or drag), shared with placement.
 
 // True while the pill changes on its own (spinner, progress slide, result flash, traffic
 // pulse), so the fast repaint timer runs only for as long as one of those is on screen.
@@ -389,13 +399,13 @@ static void DrawWidgetGlyph(Graphics& g, REAL cx, REAL cy, REAL size, int state,
 // UpdateLayeredWindow). Animated states never take the skip path.
 struct WidgetPaintKey {
     int w = 0, h = 0, kind = -1, flags = 0;
-    uint64_t scaleBits = 0, downBits = 0, upBits = 0, hoverBits = 0, pressBits = 0;
+    uint64_t scaleBits = 0, downBits = 0, upBits = 0, hoverBits = 0, pressBits = 0, dimBits = 0;
     uint64_t settingsHash = 0, paletteHash = 0, sparkHash = 0, familyHash = 0;
     bool operator==(const WidgetPaintKey& o) const {
         return w == o.w && h == o.h && kind == o.kind && flags == o.flags && scaleBits == o.scaleBits &&
                downBits == o.downBits && upBits == o.upBits && hoverBits == o.hoverBits &&
-               pressBits == o.pressBits && settingsHash == o.settingsHash && paletteHash == o.paletteHash &&
-               sparkHash == o.sparkHash && familyHash == o.familyHash;
+               pressBits == o.pressBits && dimBits == o.dimBits && settingsHash == o.settingsHash &&
+               paletteHash == o.paletteHash && sparkHash == o.sparkHash && familyHash == o.familyHash;
     }
 };
 static WidgetPaintKey g_widgetPaintKey;
@@ -436,11 +446,12 @@ static WidgetPaintKey MakeWidgetPaintKey(int w, int h, const Settings& s, const 
     memcpy(&k.scaleBits, &scale, sizeof(k.scaleBits));
     k.downBits = WidgetHashDouble(0, live.downBps);
     k.upBits = WidgetHashDouble(0, live.upBps);
-    float hover = g_widgetHoverAnim, press = g_widgetPressAnim;
-    uint32_t hb = 0, pb = 0;
+    float hover = g_widgetHoverAnim, press = g_widgetPressAnim, dim = g_widgetDimAnim;
+    uint32_t hb = 0, pb = 0, db = 0;
     memcpy(&hb, &hover, sizeof(hb));
     memcpy(&pb, &press, sizeof(pb));
-    k.hoverBits = hb; k.pressBits = pb;
+    memcpy(&db, &dim, sizeof(db));
+    k.hoverBits = hb; k.pressBits = pb; k.dimBits = db;
     uint64_t sh = 14695981039346656037ULL;
     const uint64_t ints[] = {(uint64_t)s.theme, (uint64_t)s.layout, (uint64_t)s.kind, s.showDownload ? 1u : 0u,
                              s.showUpload ? 1u : 0u, (uint64_t)s.speedUnit, s.binaryUnits ? 1u : 0u,
@@ -479,7 +490,7 @@ static void PaintWidget(HWND hwnd) {
     const std::wstring family = EffectiveFontFamily(s);
     const std::wstring display = EffectiveDisplayFamily(s);
     REAL px = (REAL)(s.fontSize * scale);
-    bool paused = g_paused.load();
+    bool paused = g_paused.load() || g_envPauseReasonA.load() != 0;
     LiveInfo live = GetLiveInfo();
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG animNow = now;
@@ -695,7 +706,8 @@ static void PaintWidget(HWND hwnd) {
         HGDIOBJ old = SelectObject(memDC, hbmp);
         RECT wr{}; GetWindowRect(hwnd, &wr);
         POINT dst{wr.left, wr.top}, src{0, 0}; SIZE size{w, h};
-        BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
+        const BYTE dimAlpha = (BYTE)lround(255.0f * (1.0f - 0.58f * ClampFloat(g_widgetDimAnim, 0.0f, 1.0f)));
+        BLENDFUNCTION blend{AC_SRC_OVER, 0, dimAlpha, AC_SRC_ALPHA};
         // The widget is either an embedded child of the taskbar (SetParent) or a topmost
         // overlay. Pass the position explicitly only in overlay mode: for a child window the
         // position is relative to the taskbar's client area and is managed by RepositionWidget.

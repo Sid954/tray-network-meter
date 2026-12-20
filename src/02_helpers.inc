@@ -54,6 +54,25 @@ static std::wstring Trim(const std::wstring& s) {
     return s.substr(a, b - a);
 }
 
+// Copies Unicode text to the clipboard (CF_UNICODETEXT). Returns false when the clipboard is busy.
+static bool CopyTextToClipboard(HWND owner, const std::wstring& text) {
+    if (!OpenClipboard(owner)) return false;
+    EmptyClipboard();
+    const size_t bytes = (text.size() + 1) * sizeof(wchar_t);
+    HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+    bool ok = false;
+    if (mem) {
+        if (void* dst = GlobalLock(mem)) {
+            memcpy(dst, text.c_str(), bytes);
+            GlobalUnlock(mem);
+            if (SetClipboardData(CF_UNICODETEXT, mem)) ok = true;
+        }
+        if (!ok) GlobalFree(mem);
+    }
+    CloseClipboard();
+    return ok;
+}
+
 static bool ParseColor(const std::wstring& text, DWORD* outRgb) {
     std::wstring t = Trim(text);
     if (t.empty()) return false;

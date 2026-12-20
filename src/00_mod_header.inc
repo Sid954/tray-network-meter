@@ -2,7 +2,7 @@
 // @id              tray-network-meter
 // @name            Tray Network Meter
 // @description     Live download/upload speed beside the system tray, with a modern dashboard for today's graph, per-app & service usage, daily history, monthly breakdown, data cap and CSV export.
-// @version         1.2.1
+// @version         1.3.0
 // @author          Sid
 // @include         explorer.exe
 // @architecture    x86-64

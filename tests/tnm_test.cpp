@@ -125,14 +125,23 @@ static void TestFormats() {
     r.valid = true; r.whenUnix = 1766100000ULL;
     r.downMbps = 123.4567; r.upMbps = 8.25; r.latencyMs = 12.345; r.jitterMs = 2.5;
     r.downMB = 6.0; r.upMB = 2.0; r.seconds = 5.5; r.connections = 4; r.canceled = false; r.id = L"hetzner-sin";
+    r.loadedMs = 47.5;
     std::wstring s = SerializeSpeedResult(r);
     CHECK(s.rfind(L"2;", 0) == 0);
-    CHECK(s.size() > 12 && s.substr(s.size() - 12) == L";hetzner-sin");
+    CHECK(s.find(L";hetzner-sin;") != std::wstring::npos);
     SpeedResult p;
     CHECK(ParseSpeedResult(s, p));
     CHECK(p.valid && !p.canceled && p.whenUnix == 1766100000ULL && p.connections == 4 && p.id == L"hetzner-sin");
+    CHECK(fabs(p.loadedMs - 47.5) < 0.01);
     CHECK(fabs(p.downMbps - 123.4567) < 0.001 && fabs(p.upMbps - 8.25) < 0.001 && fabs(p.latencyMs - 12.345) < 0.01);
     CHECK(fabs(p.jitterMs - 2.5) < 0.01 && fabs(p.downMB - 6.0) < 0.001 && fabs(p.upMB - 2.0) < 0.001 && fabs(p.seconds - 5.5) < 0.01);
+    // v1.3.0 loaded-latency round-trip and older v2 values without the field
+    {
+        SpeedResult r0 = r; r0.loadedMs = 0.0;
+        SpeedResult q;
+        CHECK(ParseSpeedResult(SerializeSpeedResult(r0), q) && q.loadedMs == 0.0 && q.id == L"hetzner-sin");
+        CHECK(ParseSpeedResult(L"2;50.0000;10.0000;20.00;2.00;5.000;1.000;3.00;1766000000;4;0;hetzner-sin", q) && q.loadedMs == 0.0 && q.id == L"hetzner-sin");
+    }
     // canceled flag + clamping of connections
     r.canceled = true; r.connections = 99;
     CHECK(ParseSpeedResult(SerializeSpeedResult(r), p) && p.canceled && p.connections == 8);
@@ -243,7 +252,7 @@ static void TestStoreAndHeadline() {
     CHECK(CountChar(stored, L'\n') == 3);
     CHECK(stored.find(L"clouvider;120.0000;") != std::wstring::npos);
     std::wstring last = ReadStoredValue(L"UI.SpeedLast");
-    CHECK(last.rfind(L"2;", 0) == 0 && last.substr(last.size() - 12) == L";hetzner-nbg");
+    CHECK(last.rfind(L"2;", 0) == 0 && last.find(L";hetzner-nbg;") != std::wstring::npos);
     SpeedResult parsedLast;
     CHECK(ParseSpeedResult(last, parsedLast) && parsedLast.id == L"hetzner-nbg" && fabs(parsedLast.downMbps - 90.0) < 1e-6);
 
@@ -1203,11 +1212,12 @@ static void TestRound8() {
         // widget rows sit together, directly after the Animation rows and before Dashboard
         const int rAnim = findTarget(S0, SET_TOAST_SECONDS), rDash = findTarget(S0, SET_START_TAB);
         CHECK(rAnim >= 0 && rDash >= 0 && rKind > rAnim && rDash > rWifi && rWifi > rKind);
-        // the Widget section holds exactly the view choice and the Wi-Fi tooltip switch
+        // the Widget section holds the view choice, auto-dim and the Wi-Fi tooltip switch
         {
             int widgetRows = 0;
             for (const SetRow& r : S0.rows) if (r.section == L"Widget") widgetRows++;
-            CHECK(widgetRows == 2);
+            CHECK(widgetRows == 3);
+            CHECK(findTarget(S0, SET_AUTO_DIM) > rKind && findTarget(S0, SET_AUTO_DIM) < rDash);
         }
 
         // Wi-Fi tooltip toggle flips the pref and its atomic
@@ -4677,11 +4687,12 @@ static void TestRound22() {
         WidgetView c = BuildWidgetView(s13, WidgetKind::ValuesGraph, 1.0);
         WidgetDrawResources& r3 = WidgetResources(fam, disp, 13);
         CHECK(r3.unitFont != u1 && r3.numFont != n1 && r3.labelFont != l1);
-        Font* u3 = r3.unitFont;
+        CHECK(r3.px == 13 && r3.unitFont && r3.numFont && r3.labelFont);
         (void)c;
         WidgetView d = BuildWidgetView(s0, WidgetKind::ValuesGraph, 1.0);
         WidgetDrawResources& r4 = WidgetResources(fam, disp, (REAL)s0.fontSize);
-        CHECK(r4.unitFont != u3);
+        // rebuilt for the original pixel size (pointer identity is not reliable after delete/new)
+        CHECK(r4.px == (REAL)s0.fontSize && r4.unitFont && r4.numFont && r4.labelFont);
         CHECK(d.width == a.width && d.height == a.height);
     }
 

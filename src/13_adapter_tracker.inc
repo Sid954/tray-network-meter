@@ -192,6 +192,7 @@ static void NetworkWorkerThread() {
     uint64_t spikeMinuteBytes = 0, spikeTopBytes = 0;
     std::wstring spikeTopName;
     std::unordered_map<std::wstring, uint64_t> spikeAppBytes;
+    ULONGLONG lastEnvProbe = 0;   // metered / battery probe cadence
     TunnelMeter tunnel;
     EtwSession etw;
     AppResolver resolver;
@@ -262,6 +263,27 @@ static void NetworkWorkerThread() {
         GetLocalTime(&stNow);
         int32_t dayNow = LocalDayFromSystemTime(stNow);
 
+        // v1.3.0: metered / battery awareness. Probed every 10 s; while a chosen condition holds
+        // (metered connection and/or battery power), tracking pauses exactly like the manual
+        // pause: nothing new is stored and the pill shows the paused state.
+        if (now - lastEnvProbe >= 10000) {
+            lastEnvProbe = now;
+            SYSTEM_POWER_STATUS ps{};
+            bool onBattery = false;
+            if (GetSystemPowerStatus(&ps) && ps.ACLineStatus == 0 && ps.BatteryFlag != 128) onBattery = true;
+            g_onBatteryA.store(onBattery);
+            bool known = false;
+            const bool metered = usageimport::ReadInternetMetered(&known);
+            if (known) g_meteredConnA.store(metered);
+        }
+        const UiPrefs envPrefs = GetUiPrefs();
+        const bool envMetered = envPrefs.pauseOnMetered && g_meteredConnA.load();
+        const bool envBattery = envPrefs.pauseOnBattery && g_onBatteryA.load();
+        const int envReason = (envMetered ? 1 : 0) | (envBattery ? 2 : 0);
+        if (g_envPauseReasonA.exchange(envReason) != envReason)
+            DiagLog(L"tracking %ls (metered=%d battery=%d)", envReason ? L"auto-paused" : L"auto-resumed", envMetered ? 1 : 0, envBattery ? 1 : 0);
+        const bool pausedNow = g_paused.load() || envMetered || envBattery;
+
         if (ok) {
             uint64_t dIn = 0, dOut = 0;
             bool anyDead = false;
@@ -276,7 +298,7 @@ static void NetworkWorkerThread() {
                     uint64_t dou = p.outOctets >= st.prevOut ? p.outOctets - st.prevOut : 0;
                     dIn += di; dOut += dou;
                     if (di || dou) rawActivity = true;
-                    if (!g_paused.load() && elapsed >= 100 && (di || dou)) AdapterUsageAdd(p.alias, dayNow, di + dou);
+                    if (!pausedNow && elapsed >= 100 && (di || dou)) AdapterUsageAdd(p.alias, dayNow, di + dou);
                     const bool pdaNet = LooksLikePdaNet(p.alias, p.description);
                     if (di || dou) st.quiet = 0;
                     else if (pdaNet) st.quiet = std::min(st.quiet + 1, 1000);
@@ -306,7 +328,7 @@ static void NetworkWorkerThread() {
                     downBps = bps;
                     rawBytes = total;
                     if (total) rawActivity = true;
-                    if (!g_paused.load() && total) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, total, 0);
+                    if (!pausedNow && total) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, total, 0);
                 }
             } else if (tunnelMode) {
                 combined = true;
@@ -314,7 +336,7 @@ static void NetworkWorkerThread() {
                 downBps = (double)dIn * 1000.0 / (double)elapsed;
                 upBps = (double)dOut * 1000.0 / (double)elapsed;
                 rawBytes = dIn + dOut;
-                if (!g_paused.load() && (dIn || dOut)) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, dIn, dOut);
+                if (!pausedNow && (dIn || dOut)) g_history.AddSample(dayNow, stNow.wHour * 60 + stNow.wMinute, dIn, dOut);
             }
             prevTick = now;
             std::lock_guard<std::mutex> lock(g_netInfoMx);
@@ -341,12 +363,11 @@ static void NetworkWorkerThread() {
         // Per-app & service update (ETW byte deltas + live sockets)
         std::unordered_map<DWORD, Flow> pidBytes;
         if (g_etwActive.load()) etw.Drain(pidBytes);
-        std::vector<AppLiveSnap> appSnaps = resolver.ResolveTick(pidBytes, elapsed, g_paused.load());
-        g_appStore.UpdateTick(appSnaps, dayNow, stNow.wHour, !g_paused.load() && g_etwActive.load());
+        std::vector<AppLiveSnap> appSnaps = resolver.ResolveTick(pidBytes, elapsed, pausedNow);
+        g_appStore.UpdateTick(appSnaps, dayNow, stNow.wHour, !pausedNow && g_etwActive.load());
 
         // Pausing freezes the display: the last measured speeds and graph samples stay as they
         // were (nothing new is stored while paused) instead of being zeroed out.
-        const bool pausedNow = g_paused.load();
         // Per-hour peak rate for the 24-hour graph, from the same real tick bytes as the sample
         // above (taken before the noise floor so a burst is kept at its true speed).
         if (ok && !pausedNow && (downBps > 0.0 || upBps > 0.0))
@@ -364,7 +385,7 @@ static void NetworkWorkerThread() {
             PushSparkSample(downBps, upBps);
             PushThroughputTick(downBps, upBps, elapsed, appSnaps);
         }
-        FoldMinuteApps((int64_t)dayNow * 1440 + stNow.wHour * 60 + stNow.wMinute, appSnaps, !g_paused.load() && g_etwActive.load());
+        FoldMinuteApps((int64_t)dayNow * 1440 + stNow.wHour * 60 + stNow.wMinute, appSnaps, !pausedNow && g_etwActive.load());
 
         // Round 11: big-transfer toast. Real tick bytes are summed per local minute; when that
         // minute ends at/over the chosen size, one message names the app that used the most.
@@ -380,7 +401,7 @@ static void NetworkWorkerThread() {
                 spikeMinuteKey = minuteKey;
                 spikeMinuteBytes = 0; spikeTopBytes = 0; spikeTopName.clear(); spikeAppBytes.clear();
             }
-            if (ok && !g_paused.load() && rawBytes) {
+            if (ok && !pausedNow && rawBytes) {
                 spikeMinuteBytes += rawBytes;
                 for (const AppLiveSnap& a : appSnaps) {
                     const uint64_t ab = a.deltaDown + a.deltaUp;
@@ -392,7 +413,7 @@ static void NetworkWorkerThread() {
         }
 
         // Remember when traffic last moved (used by the pill animation pacing).
-        if (ok && !g_paused.load() && rawActivity) g_widgetLastTrafficTick.store(now);
+        if (ok && !pausedNow && rawActivity) g_widgetLastTrafficTick.store(now);
         if (g_widgetStartTick.load() == 0) g_widgetStartTick.store(now);
 
         if (now - lastResSample >= 5000) { SampleModResources(); lastResSample = now; }

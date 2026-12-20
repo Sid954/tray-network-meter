@@ -62,10 +62,18 @@ static void TogglePausedTracking(HWND hwnd) {
 #define IDM_TNM_SETTINGS 233
 #define IDM_TNM_EXIT 234
 #endif
+#define IDM_RESTORE_NET 241
+#define IDM_SHORTCUTS 242
+#define IDM_WHATS_USING 243
 #define IDM_HIDE 240
 #define IDM_SRC_AUTO 250
 #define IDM_SRC_ALL 251
 #define IDM_SRC_ADAPTER_BASE 1000
+
+// Defined in later sections (29_settings_actions.inc / 31_notifications.inc).
+static void RestoreBlockedAdaptersAsync(HWND hwnd);
+static void OpenShortcutsOverlay();
+static void OpenWhatsUsingBandwidth();
 
 static std::vector<AdapterPick> g_menuAdapters;
 static std::atomic<bool> g_inModalDialog{false};
@@ -104,6 +112,9 @@ static void HandleMenuCommand(HWND hwnd, UINT command) {
         case IDM_SRC_AUTO: SetAdapterSelection(AdapterMode::Auto, L""); break;
         case IDM_SRC_ALL: SetAdapterSelection(AdapterMode::All, L""); break;
         case IDM_PAUSE: TogglePausedTracking(hwnd); break;
+        case IDM_WHATS_USING: OpenWhatsUsingBandwidth(); break;
+        case IDM_SHORTCUTS: OpenShortcutsOverlay(); break;
+        case IDM_RESTORE_NET: RestoreBlockedAdaptersAsync(g_hPopup.load()); break;
         case IDM_RESET_PLACEMENT:
             ResetPopupPlacement();
             if (hwnd) { RepositionWidget(hwnd); PaintWidget(hwnd); }
@@ -162,6 +173,8 @@ static void ShowContextMenu(HWND hwnd) {
     if (!menu) return;
 
     AppendMenuW(menu, MF_STRING | (g_paused.load() ? MF_CHECKED : 0), IDM_PAUSE, g_paused.load() ? L"Resume tracking" : L"Pause tracking");
+    AppendMenuW(menu, MF_STRING, IDM_WHATS_USING, L"What's using bandwidth?");
+    if (!ListBlockedAdapters().empty()) AppendMenuW(menu, MF_STRING, IDM_RESTORE_NET, L"Restore internet connection");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     for (int k = 0; k < kWidgetKindCount; k++) {
         AppendMenuW(menu, MF_STRING, (UINT)(IDM_KIND_BASE + k), KindName((WidgetKind)k));
@@ -192,6 +205,7 @@ static void ShowContextMenu(HWND hwnd) {
     AppendMenuW(menu, MF_STRING, IDM_RESET_ALL, L"Reset all history...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, IDM_NET_SETTINGS, L"Open Network Settings");
+    AppendMenuW(menu, MF_STRING, IDM_SHORTCUTS, L"Keyboard shortcuts\tF1");
 #ifndef TNM_STANDALONE
     AppendMenuW(menu, MF_STRING, IDM_WH_SETTINGS, L"Windhawk Settings");
 #else

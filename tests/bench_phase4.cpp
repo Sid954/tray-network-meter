@@ -6,7 +6,7 @@
 // BENCH_VIEW (BuildWidgetView iterations, default 400), BENCH_PAINT (PaintWidget iterations, default 300).
 #define TNM_STANDALONE 1
 #define WH_MOD_ID L"tray-network-meter"
-#define WH_MOD_VERSION L"1.2.1"
+#define WH_MOD_VERSION L"1.3.0"
 #include "standalone/tnm_shim.h"
 void TNM_TraySetVisible(bool) {}
 void TNM_UiThreadExiting() {}

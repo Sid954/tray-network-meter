@@ -14,7 +14,12 @@ enum SetTarget {
     SET_RULE_LIMIT, SET_RULE_LIMIT_TEXT, SET_RULE_PERIOD, SET_RULE_WARN, SET_RULE_SCOPE, SET_RULE_ADAPTER, SET_RULE_ACTION, SET_RULE_REMOVE,
     // Round 9: one widget view choice + the Wi-Fi tooltip line.
     SET_W_KIND, SET_W_WIFI_TIP,
-    SET_OPEN_WINDHAWK, SET_CHECK_UPDATE
+    SET_OPEN_WINDHAWK, SET_CHECK_UPDATE, SET_UPDATE_NOTES,
+    // v1.3.0: idle dim, metered/battery awareness, billing cycle, notifications, diagnostics, backups.
+    SET_AUTO_DIM, SET_PAUSE_METERED, SET_PAUSE_BATTERY, SET_BILLING_DAY,
+    SET_NOTIFY_UPDATES, SET_QUIET_ENABLED, SET_QUIET_FROM, SET_QUIET_TO,
+    SET_DIAG_LOG, SET_COPY_DIAG, SET_DATA_BACKUP, SET_DATA_RESTORE,
+    SET_IMPORT_FROM_APP, SET_SEND_TO_MOD
 #ifdef TNM_STANDALONE
     ,
     // Standalone: the Windhawk schema settings, editable in-app and applied live.
@@ -56,6 +61,12 @@ static std::wstring UpdateStatusText();
 static std::wstring UpdateButtonLabel(bool* busyOut = nullptr, bool* openOut = nullptr);
 static void UpdateRequestCheck(bool manual);
 static void UpdateOpenDownloaded();
+#ifdef TNM_STANDALONE
+static bool UpdateReadyToInstall();
+static void UpdateInstallReadyNow();
+#endif
+static std::wstring UpdateLastCheckedText();
+static std::wstring UpdateNotesText();
 
 static int SetEditCode(int target, int rule) { return target * 16 + (rule + 1); }
 static bool MatchesSearch(const std::wstring& hay, const std::wstring& needleLower) {
@@ -69,6 +80,16 @@ static const wchar_t* kSpeedConnNames[4] = {L"1 connection", L"2 connections", L
 static const wchar_t* kRulePeriodNames[3] = {L"Monthly", L"Weekly", L"Daily"};
 static const wchar_t* kRuleScopeNames[2] = {L"All adapters in use", L"Specific adapter"};
 static const wchar_t* kRuleActionNames[3] = {L"Warn only", L"Cut internet", L"Warn + cut"};
+static const wchar_t* kAutoDimNames[4] = {L"Off", L"After 10 s", L"After 30 s", L"After 60 s"};
+static const wchar_t* kBillingDayNames[4] = {L"Day 1", L"Day 5", L"Day 10", L"Day 15"};
+static int QuietTimeIndex(int minutes) {
+    int best = 0, bestDiff = 100000;
+    for (int i = 0; i < 48; i++) {
+        const int d = abs(kQuietTimeOptions[i] - minutes);
+        if (d < bestDiff) { bestDiff = d; best = i; }
+    }
+    return best;
+}
 
 static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstring& search, int blockedCount) {
     std::vector<SetRow> all;
@@ -120,6 +141,8 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(L"Widget", L"Widget view", L"What the taskbar pill shows. Middle-click, the mouse wheel or the right-click menu switch it too. A running speed test, its short result flash, No internet and Paused still take over while they apply", CTL_CHOICE, SET_W_KIND, -1, KindName((WidgetKind)curKind));
     }
     add(L"Widget", L"Wi-Fi details in tooltip", L"Show SSID, band, link speed and signal on hover; the line turns amber/red when the signal is weak", CTL_TOGGLE, SET_W_WIFI_TIP, -1, L"", p.wWifiTip != 0);
+    add(L"Widget", L"Dim pill when idle", L"Fade the pill while no traffic is flowing and the pointer is away; hover or click brings it back. Drag the pill along the taskbar to move it", CTL_CHOICE, SET_AUTO_DIM, -1,
+        kAutoDimNames[OptionIndex(kAutoDimOptions, 4, p.autoDimSec)]);
 #ifdef TNM_STANDALONE
     {
         auto sInt = [](PCWSTR k) { return TNM_GetIntSettingValue(k); };
@@ -217,10 +240,20 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
     {
         bool busy = false, openReady = false;
         const std::wstring btn = UpdateButtonLabel(&busy, &openReady);
-        add(L"App updates", L"Check for updates", UpdateStatusText(), CTL_BUTTON, SET_CHECK_UPDATE, -1, btn, false, 0.0f, 0, 0, 1, L"", busy);
+        const std::wstring status = UpdateStatusText() + L" \u00B7 " + UpdateLastCheckedText();
+        add(L"App updates", L"Check for updates", status, CTL_BUTTON, SET_CHECK_UPDATE, -1, btn, false, 0.0f, 0, 0, 1, L"", busy);
+        const std::wstring notes = UpdateNotesText();
+        if (!notes.empty()) {
+            std::wstring first = notes;
+            const size_t nl = first.find(L'\n');
+            if (nl != std::wstring::npos) first = first.substr(0, nl);
+            first = Trim(first);
+            if (first.size() > 140) first = first.substr(0, 140) + L"\u2026";
+            add(L"App updates", L"What's new", first, CTL_BUTTON, SET_UPDATE_NOTES, -1, L"Copy notes");
+        }
         const bool autoUpd = schemaSet.autoUpdate;
 #ifdef TNM_STANDALONE
-        add(L"App updates", L"Automatic updates", L"Check for a new release in the background about once a day and install it automatically", CTL_TOGGLE, SET_TNM_AUTOUPDATE, -1, L"", autoUpd);
+        add(L"App updates", L"Automatic updates", L"Check for a new release in the background about once a day; when one is ready you choose Restart now or Later", CTL_TOGGLE, SET_TNM_AUTOUPDATE, -1, L"", autoUpd);
 #else
         add(L"App updates", L"Automatic updates", L"Checks for and saves new releases about once a day; change this in Windhawk > Tray Network Meter > Settings", CTL_BUTTON, SET_OPEN_WINDHAWK, -1,
             autoUpd ? L"On \u00B7 Windhawk" : L"Off \u00B7 Windhawk");
@@ -244,6 +277,8 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(L"Data limits", L"Custom monthly cap", L"Type any exact monthly limit in GB (over 200 works too); 0 turns the cap off",
             CTL_TEXT, SET_MONTHLY_CAP_TEXT, -1, effCap > 0 ? std::to_wstring(effCap) : L"", false, 0.0f, 0, 0, 1, L"GB, e.g. 750");
     }
+    add(L"Data limits", L"Billing cycle starts on", L"Day of the month the monthly cap forecast counts from (Day 1 = calendar month)", CTL_CHOICE, SET_BILLING_DAY, -1,
+        kBillingDayNames[OptionIndex(kBillingDayOptions, 4, p.billingDay)]);
     add(L"Data limits", L"Add data limit", L"Warn or cut the connection when usage crosses a limit", CTL_BUTTON, SET_ADD_RULE, -1, L"Add limit", false, 0.0f, 0, 0, 1, L"", (int)p.capRules.size() >= kMaxCapRules);
     for (int i = 0; i < (int)p.capRules.size(); i++) {
         const CapRule& r = p.capRules[i];
@@ -262,6 +297,31 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
         add(sec, L"When reached", L"Cut internet disconnects Wi-Fi directly, or disables the adapter (needs administrator rights; re-enable it here or in Windows)", CTL_CHOICE, SET_RULE_ACTION, i, kRuleActionNames[ClampInt(r.action, 0, 2)]);
         add(sec, L"Remove this limit", L"Delete this limit rule", CTL_BUTTON, SET_RULE_REMOVE, i, L"Remove");
     }
+
+    // Metered & battery (v1.3.0)
+    add(L"Metered & battery", L"Pause on metered", L"Stop recording while Windows reports this internet connection as metered (mobile data, capped hotspot)", CTL_TOGGLE, SET_PAUSE_METERED, -1, L"", p.pauseOnMetered != 0);
+    add(L"Metered & battery", L"Pause on battery", L"Stop recording while the PC runs on battery power", CTL_TOGGLE, SET_PAUSE_BATTERY, -1, L"", p.pauseOnBattery != 0);
+
+    // Notifications (v1.3.0)
+    add(L"Notifications", L"Update ready alert", L"Windows notification when a new version has been downloaded and is ready to install", CTL_TOGGLE, SET_NOTIFY_UPDATES, -1, L"", p.notifyUpdates != 0);
+    add(L"Notifications", L"Quiet hours", L"Silence Windows notifications (cap alerts, updates) during the quiet window", CTL_TOGGLE, SET_QUIET_ENABLED, -1, L"", p.quietEnabled != 0);
+    add(L"Notifications", L"Quiet from", L"Start of the quiet window", CTL_CHOICE, SET_QUIET_FROM, -1, FormatMinutesHm(p.quietStart));
+    add(L"Notifications", L"Quiet to", L"End of the quiet window", CTL_CHOICE, SET_QUIET_TO, -1, FormatMinutesHm(p.quietEnd));
+
+    // History & backup (v1.3.0): rolling .bak recovery, portable backup folders and Windhawk exchange.
+    add(L"History & backup", L"Back up data", L"Save history.dat and app_history.dat to a timestamped folder in Downloads", CTL_BUTTON, SET_DATA_BACKUP, -1, L"Back up now");
+    add(L"History & backup", L"Restore automatic backup", L"Put the last saved .bak copies back in place (history.dat.bak, app_history.dat.bak)", CTL_BUTTON, SET_DATA_RESTORE, -1,
+        L"Restore", false, 0.0f, 0, 0, 1, L"", !HasAnyDataBackup());
+#ifdef TNM_STANDALONE
+    add(L"History & backup", L"Import history or backup", L"Copy history.dat and app_history.dat from a backup folder or the Windhawk mod's data folder (existing app history is replaced)", CTL_BUTTON, SET_TNM_IMPORT, -1, L"Import\u2026");
+    add(L"History & backup", L"Send history to Windhawk mod", L"Stage this app's history for the Windhawk mod; afterwards open the mod's Settings \u203A History & backup and choose Import from tray app", CTL_BUTTON, SET_SEND_TO_MOD, -1, L"Send");
+#else
+    add(L"History & backup", L"Import from tray app", L"Copy history.dat and app_history.dat staged by the standalone TrayNetworkMeter app (Settings \u203A History & backup \u203A Send history to Windhawk mod)", CTL_BUTTON, SET_IMPORT_FROM_APP, -1, L"Import");
+#endif
+
+    // Diagnostics (v1.3.0)
+    add(L"Diagnostics", L"Diagnostics log", L"Append tracking events and errors to diagnostics.log in the data folder (rotates at 512 KB)", CTL_TOGGLE, SET_DIAG_LOG, -1, L"", p.diagLog != 0);
+    add(L"Diagnostics", L"Copy diagnostics", L"Copy version, tracking state, data file status and recent log lines to the clipboard", CTL_BUTTON, SET_COPY_DIAG, -1, L"Copy");
 
 #ifdef TNM_STANDALONE
     {
@@ -287,7 +347,6 @@ static std::vector<SetRow> BuildSettingsRows(const UiPrefs& p, const std::wstrin
 
         // Startup & data.
         add(L"Startup & data", L"Start with Windows", L"Launch TrayNetworkMeter when you sign in (current user, no administrator rights needed)", CTL_TOGGLE, SET_TNM_AUTOSTART, -1, L"", TNM_AutostartEnabled());
-        add(L"Startup & data", L"Import history from Windhawk", L"Copy the Windhawk mod's history.dat and app_history.dat into this app (read-only from Windhawk; existing app history is replaced; close both apps to avoid drift)", CTL_BUTTON, SET_TNM_IMPORT, -1, L"Import\u2026");
     }
 #endif
 

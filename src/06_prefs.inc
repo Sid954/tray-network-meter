@@ -37,6 +37,25 @@ struct UiPrefs {
     // right-click menu, middle-click, wheel). The only remaining widget pref is the
     // Wi-Fi details line in the hover tooltip.
     int wWifiTip = 1;        // Wi-Fi details line in the hover tooltip
+    // v1.3.0: metered/battery awareness, notification controls, billing cycle, idle dim, log.
+    int pauseOnMetered = 0;  // pause tracking while the internet connection is metered
+    int pauseOnBattery = 0;  // pause tracking while the PC runs on battery
+    int notifyUpdates = 1;   // desktop notification when an update is ready
+    int quietEnabled = 0;    // suppress desktop notifications during quiet hours
+    int quietStart = 22 * 60;  // minutes from midnight (30-minute steps)
+    int quietEnd = 7 * 60;
+    int billingDay = 1;      // day of month the monthly cap cycle starts (1..28)
+    int autoDimSec = 0;      // 0 = off; 10/30/60 s without traffic or hover before the pill dims
+    int diagLog = 0;         // append events to diagnostics.log in the data folder
+};
+
+static const int kQuietStepMin = 30;
+static const int kBillingDayOptions[4] = {1, 5, 10, 15};
+static const int kAutoDimOptions[4] = {0, 10, 30, 60};
+static const int kDiagLogOptions[2] = {0, 1};
+static const int kQuietTimeOptions[48] = {
+    0, 30, 60, 90, 120, 150, 180, 210, 240, 270, 300, 330, 360, 390, 420, 450, 480, 510, 540, 570, 600, 630, 660, 690,
+    720, 750, 780, 810, 840, 870, 900, 930, 960, 990, 1020, 1050, 1080, 1110, 1140, 1170, 1200, 1230, 1260, 1290, 1320, 1350, 1380, 1410,
 };
 
 // The monthly cap used everywhere: an in-app value once the user sets one, otherwise the
@@ -67,6 +86,74 @@ static std::atomic<int> g_minShowBpsA{0};
 static std::atomic<int> g_widgetWifiTipA{1};
 static std::atomic<int> g_hotkeysEnabledA{1};
 static std::atomic<int> g_spikeToastMBA{0};
+static std::atomic<int> g_pauseMeteredA{0};
+static std::atomic<int> g_pauseBatteryA{0};
+static std::atomic<int> g_notifyUpdatesA{1};
+static std::atomic<int> g_quietEnabledA{0};
+static std::atomic<int> g_quietStartA{22 * 60};
+static std::atomic<int> g_quietEndA{7 * 60};
+static std::atomic<int> g_billingDayA{1};
+static std::atomic<int> g_autoDimSecA{0};
+static std::atomic<int> g_diagLogA{0};
+static std::atomic<bool> g_meteredConnA{false};   // last probed: internet connection is metered
+static std::atomic<bool> g_onBatteryA{false};     // last probed: running on battery
+static std::atomic<int> g_envPauseReasonA{0};     // 0 none, 1 metered, 2 battery, 3 both (tracking auto-paused)
+
+// True while the configured quiet-hours window covers the current local time.
+static bool QuietHoursActiveNow() {
+    if (!g_quietEnabledA.load()) return false;
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const int m = st.wHour * 60 + st.wMinute;
+    const int s = ClampInt(g_quietStartA.load(), 0, 1439), e = ClampInt(g_quietEndA.load(), 0, 1439);
+    if (s == e) return false;
+    return s < e ? (m >= s && m < e) : (m >= s || m < e);
+}
+
+static std::wstring FormatMinutesHm(int minutes) {
+    minutes = ((minutes % 1440) + 1440) % 1440;
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%02d:%02d", minutes / 60, minutes % 60);
+    return buf;
+}
+
+// Diagnostics log: appends to diagnostics.log in the data folder while the pref is on.
+static std::mutex g_diagLogMx;
+static void DiagLog(const wchar_t* fmt, ...) {
+    if (!g_diagLogA.load() || !fmt) return;
+    wchar_t msg[768];
+    va_list ap;
+    va_start(ap, fmt);
+    _vsnwprintf_s(msg, _countof(msg), _TRUNCATE, fmt, ap);
+    va_end(ap);
+    WCHAR dir[MAX_PATH] = {};
+    if (Wh_GetModStoragePath(dir, ARRAYSIZE(dir)) == 0 || !dir[0]) return;
+    std::wstring path = std::wstring(dir) + L"\\diagnostics.log";
+    std::lock_guard<std::mutex> lock(g_diagLogMx);
+    HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 512 * 1024) {
+        CloseHandle(h);
+        MoveFileExW(path.c_str(), (path + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+        h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+    }
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    wchar_t line[1024];
+    swprintf(line, 1024, L"%04u-%02u-%02u %02u:%02u:%02u %s\r\n", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, msg);
+    const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, nullptr, 0, nullptr, nullptr);
+    if (n > 1) {
+        std::string utf8((size_t)n - 1, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8.data(), n - 1, nullptr, nullptr);
+        DWORD wrote = 0;
+        WriteFile(h, utf8.data(), (DWORD)utf8.size(), &wrote, nullptr);
+    }
+    CloseHandle(h);
+}
 
 // Reads a string value from Windhawk mod storage, growing the buffer as needed.
 // Wh_GetStringValue returns 0 both for a missing value and for a buffer that is too
@@ -150,6 +237,15 @@ static void PublishUiPrefsLocked() {
     g_widgetWifiTipA.store(g_uiPrefs.wWifiTip ? 1 : 0);
     g_hotkeysEnabledA.store(g_uiPrefs.hotkeys ? 1 : 0);
     g_spikeToastMBA.store(kSpikeToastOptions[SpikeToastOptionIndex(g_uiPrefs.spikeToastMB)]);
+    g_pauseMeteredA.store(g_uiPrefs.pauseOnMetered ? 1 : 0);
+    g_pauseBatteryA.store(g_uiPrefs.pauseOnBattery ? 1 : 0);
+    g_notifyUpdatesA.store(g_uiPrefs.notifyUpdates ? 1 : 0);
+    g_quietEnabledA.store(g_uiPrefs.quietEnabled ? 1 : 0);
+    g_quietStartA.store(ClampInt(g_uiPrefs.quietStart, 0, 1439) / kQuietStepMin * kQuietStepMin);
+    g_quietEndA.store(ClampInt(g_uiPrefs.quietEnd, 0, 1439) / kQuietStepMin * kQuietStepMin);
+    g_billingDayA.store(ClampInt(g_uiPrefs.billingDay, 1, 28));
+    g_autoDimSecA.store(kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, g_uiPrefs.autoDimSec)]);
+    g_diagLogA.store(g_uiPrefs.diagLog ? 1 : 0);
 }
 
 static void LoadUiPrefs() {
@@ -172,6 +268,15 @@ static void LoadUiPrefs() {
     p.monthlyCapGB = ClampInt(Wh_GetIntValue(L"UI.MonthlyCapGB", -1), -1, 100000);
     p.capRules = ParseCapRules(ReadStoredValue(L"UI.CapRules"));
     p.wWifiTip = Wh_GetIntValue(L"UI.Widget.WifiTip", p.wWifiTip) != 0 ? 1 : 0;
+    p.pauseOnMetered = Wh_GetIntValue(L"UI.PauseOnMetered", p.pauseOnMetered) != 0 ? 1 : 0;
+    p.pauseOnBattery = Wh_GetIntValue(L"UI.PauseOnBattery", p.pauseOnBattery) != 0 ? 1 : 0;
+    p.notifyUpdates = Wh_GetIntValue(L"UI.NotifyUpdates", p.notifyUpdates) != 0 ? 1 : 0;
+    p.quietEnabled = Wh_GetIntValue(L"UI.QuietEnabled", p.quietEnabled) != 0 ? 1 : 0;
+    p.quietStart = ClampInt(Wh_GetIntValue(L"UI.QuietStart", p.quietStart), 0, 1439) / kQuietStepMin * kQuietStepMin;
+    p.quietEnd = ClampInt(Wh_GetIntValue(L"UI.QuietEnd", p.quietEnd), 0, 1439) / kQuietStepMin * kQuietStepMin;
+    p.billingDay = ClampInt(Wh_GetIntValue(L"UI.BillingDay", p.billingDay), 1, 28);
+    p.autoDimSec = kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, Wh_GetIntValue(L"UI.AutoDimSec", p.autoDimSec))];
+    p.diagLog = Wh_GetIntValue(L"UI.DiagLog", p.diagLog) != 0 ? 1 : 0;
     std::lock_guard<std::mutex> lock(g_uiPrefsMx);
     g_uiPrefs = p;
     PublishUiPrefsLocked();
@@ -202,6 +307,15 @@ static void ApplyUiPrefs(const UiPrefs& p, bool persist) {
     g_uiPrefs.speedConnections = kSpeedConnOptions[OptionIndex(kSpeedConnOptions, 4, g_uiPrefs.speedConnections)];
     g_uiPrefs.monthlyCapGB = ClampInt(g_uiPrefs.monthlyCapGB, -1, 100000);
     g_uiPrefs.wWifiTip = g_uiPrefs.wWifiTip ? 1 : 0;
+    g_uiPrefs.pauseOnMetered = g_uiPrefs.pauseOnMetered ? 1 : 0;
+    g_uiPrefs.pauseOnBattery = g_uiPrefs.pauseOnBattery ? 1 : 0;
+    g_uiPrefs.notifyUpdates = g_uiPrefs.notifyUpdates ? 1 : 0;
+    g_uiPrefs.quietEnabled = g_uiPrefs.quietEnabled ? 1 : 0;
+    g_uiPrefs.quietStart = ClampInt(g_uiPrefs.quietStart, 0, 1439) / kQuietStepMin * kQuietStepMin;
+    g_uiPrefs.quietEnd = ClampInt(g_uiPrefs.quietEnd, 0, 1439) / kQuietStepMin * kQuietStepMin;
+    g_uiPrefs.billingDay = ClampInt(g_uiPrefs.billingDay, 1, 28);
+    g_uiPrefs.autoDimSec = kAutoDimOptions[OptionIndex(kAutoDimOptions, 4, g_uiPrefs.autoDimSec)];
+    g_uiPrefs.diagLog = g_uiPrefs.diagLog ? 1 : 0;
     PublishUiPrefsLocked();
     if (!persist) return;
     Wh_SetIntValue(L"UI.TextScale", g_uiPrefs.textScale);
@@ -222,6 +336,15 @@ static void ApplyUiPrefs(const UiPrefs& p, bool persist) {
     Wh_SetIntValue(L"UI.MonthlyCapGB", g_uiPrefs.monthlyCapGB);
     Wh_SetStringValue(L"UI.CapRules", SerializeCapRules(g_uiPrefs.capRules).c_str());
     Wh_SetIntValue(L"UI.Widget.WifiTip", g_uiPrefs.wWifiTip);
+    Wh_SetIntValue(L"UI.PauseOnMetered", g_uiPrefs.pauseOnMetered);
+    Wh_SetIntValue(L"UI.PauseOnBattery", g_uiPrefs.pauseOnBattery);
+    Wh_SetIntValue(L"UI.NotifyUpdates", g_uiPrefs.notifyUpdates);
+    Wh_SetIntValue(L"UI.QuietEnabled", g_uiPrefs.quietEnabled);
+    Wh_SetIntValue(L"UI.QuietStart", g_uiPrefs.quietStart);
+    Wh_SetIntValue(L"UI.QuietEnd", g_uiPrefs.quietEnd);
+    Wh_SetIntValue(L"UI.BillingDay", g_uiPrefs.billingDay);
+    Wh_SetIntValue(L"UI.AutoDimSec", g_uiPrefs.autoDimSec);
+    Wh_SetIntValue(L"UI.DiagLog", g_uiPrefs.diagLog);
     WakeWorker();  // a changed refresh interval applies at the next worker wait
 }
 
