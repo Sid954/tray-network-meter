@@ -20,7 +20,7 @@
 #define WH_MOD_ID L"local@tray-network-meter"
 #endif
 #ifndef WH_MOD_VERSION
-#define WH_MOD_VERSION L"1.3.0"
+#define WH_MOD_VERSION L"1.3.1"
 #endif
 
 #include "tnm_shim.h"
@@ -108,7 +108,7 @@ static void TrayApplyVisibility() {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TNM_TRAY;
         nid.hIcon = g_trayIcon;
-        wcscpy_s(nid.szTip, L"Tray Network Meter");
+        wcscpy_s(nid.szTip, L"Tray Network Meter - click for dashboard, double-click to restore the pill");
         if (Shell_NotifyIconW(NIM_ADD, &nid)) g_trayAdded = true;
     } else if (!want && g_trayAdded) {
         NOTIFYICONDATAW nid{};
@@ -172,6 +172,14 @@ static LRESULT CALLBACK HostWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU) {
                 TrayShowMenu(hwnd);
             } else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) {
+                // Double-click on the tray icon restores the pill and shows the dashboard.
+                TNM_ShowPill(true);
+                TNM_OpenDashboard(false);
+                if (g_popupVisible) {
+                    if (HWND popup = g_hPopup.load()) TriggerToast(popup, L"Pill restored to the taskbar", true, 2.4f);
+                }
+            } else if (LOWORD(lParam) == WM_LBUTTONUP) {
+                // Single click opens (or brings back) the dashboard.
                 TNM_OpenDashboard(false);
             }
             return 0;
@@ -266,6 +274,7 @@ static HWND FindOtherPillWindow() {
 void TNM_OpenDashboard(bool settings) {
     HWND popup = g_hPopup.load();
     if (!popup) return;
+    g_popupHiddenAt = 0;  // a tray click must not be swallowed by the click debounce
     if (!g_popupVisible) TogglePopup(g_hWidget.load());
     if (settings) {
         if (!g_showSettings) OpenSettingsPage(popup);

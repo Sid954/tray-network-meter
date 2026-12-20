@@ -43,63 +43,247 @@ static void DrawPopupTabContent(Graphics& g, const PopupLayout& L, const Palette
 // over the tab content area and are dismissed by any click or Esc.
 static bool OverlayOpen() { return g_showShortcuts || g_showWelcome; }
 
-static void DrawOverlayCard(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
-    const REAL s = L.s;
-    SolidBrush bg(pal.ground);
-    const REAL top = L.contentY - 2 * s, h = (L.contentBottom - L.contentY) + 4 * s;
-    g.FillRectangle(&bg, RectF(0, top, L.W, h));
-    GraphicsState clip = g.Save();
-    g.SetClip(RectF(0, top, L.W, h));
-    const REAL x = L.m + 6 * s, w = L.W - 2 * x;
-    REAL y = L.contentY + 10 * s;
-    DrawTextIn(g, g_showWelcome ? L"Welcome to Tray Network Meter" : L"Keyboard shortcuts and gestures", F.title,
-               pal.text, x, y, w, 26 * s, StringAlignmentNear, true);
-    y += 28 * s;
-    struct Row { const wchar_t* key; const wchar_t* desc; };
-    static const Row kWelcomeRows[] = {
-        {L"Pill", L"Live download and upload speed in the taskbar. Click it to open this dashboard."},
-        {L"Today", L"Last 60 seconds, 60 minutes or 24 hours plus today's top apps and hourly usage."},
-        {L"Apps", L"What is using bandwidth right now, in the last hour, today or over 30 days."},
-        {L"Daily / Monthly", L"Day-by-day history, monthly totals, data limits and the cap forecast."},
-        {L"Speed", L"Speed tests and ping against public testers; results are kept in history."},
-        {L"Pill menu", L"Right-click the pill for traffic source, theme, restore internet and more."},
-        {L"Move it", L"Drag the pill along the taskbar. Double-click it to re-dock the dashboard."},
-        {L"Shortcuts", L"Press F1 any time for the full list of keys and pill gestures."},
-    };
-    static const Row kShortcutRows[] = {
-        {L"Ctrl+Alt+N", L"Open or close the dashboard"},
-        {L"Ctrl+Alt+P", L"Pause or resume tracking"},
-        {L"Ctrl+Alt+S", L"Run a speed test (and open Speed)"},
-        {L"1 \u2013 5", L"Switch tab"},
-        {L"\u2190 / \u2192", L"Previous / next tab"},
-        {L"F1", L"This shortcut sheet"},
-        {L"Esc", L"Close the dashboard (or this sheet)"},
-        {L"Tab", L"Move keyboard focus (Shift+Tab goes back)"},
-        {L"Enter / Space", L"Activate the focused control"},
-        {L"Left / Right", L"Adjust a focused slider or choice"},
-        {L"F3 / Ctrl+F", L"Search settings"},
-        {L"Click pill", L"Open or close the dashboard"},
-        {L"Drag pill", L"Move the pill along the taskbar"},
-        {L"Long-press", L"Pause or resume tracking"},
-        {L"Double-click", L"Re-dock the dashboard"},
-        {L"Wheel", L"Change the pill view"},
-        {L"Middle-click", L"Cycle the pill view"},
-        {L"Right-click", L"Menu: what's using bandwidth, restore internet, source, theme"},
-    };
-    const Row* rows = g_showWelcome ? kWelcomeRows : kShortcutRows;
-    const int n = g_showWelcome ? (int)(sizeof(kWelcomeRows) / sizeof(kWelcomeRows[0]))
-                                : (int)(sizeof(kShortcutRows) / sizeof(kShortcutRows[0]));
-    const REAL avail = (L.contentBottom - 26 * s) - y;
-    const REAL step = ClampFloat(avail / (REAL)std::max(1, n), 15.0f * s, 25.0f * s);
-    const REAL keyW = std::min(150.0f * s, w * 0.28f);
-    for (int i = 0; i < n; i++) {
-        DrawTextIn(g, rows[i].key, F.monoBold, pal.text, x, y, keyW, step, StringAlignmentNear, true);
-        DrawTextIn(g, rows[i].desc, F.small, MixColor(pal.muted, pal.text, 0.40f), x + keyW + 10 * s, y, w - keyW - 10 * s,
-                   step, StringAlignmentNear, true);
-        y += step;
+// ---- v1.3.0 overlay redesign: stroke icons, keycap chips and word-wrapped copy ----
+enum OverlayIcon { OI_PULSE, OI_CHART, OI_APPS, OI_GAUGE, OI_DRAG, OI_KEYS };
+
+static void DrawOverlayIcon(Graphics& g, OverlayIcon kind, REAL cx, REAL cy, REAL sz, const Color& color, REAL sw) {
+    Pen pen(color, std::max<REAL>(1.0f, sw));
+    pen.SetStartCap(LineCapRound); pen.SetEndCap(LineCapRound); pen.SetLineJoin(LineJoinRound);
+    const REAL r = sz * 0.5f;
+    switch (kind) {
+        case OI_PULSE: {
+            PointF p[6] = {PointF(cx - r, cy), PointF(cx - r * 0.45f, cy), PointF(cx - r * 0.15f, cy - r * 0.62f),
+                           PointF(cx + r * 0.18f, cy + r * 0.62f), PointF(cx + r * 0.5f, cy), PointF(cx + r, cy)};
+            g.DrawLines(&pen, p, 6);
+            break;
+        }
+        case OI_CHART: {
+            g.DrawLine(&pen, cx - r, cy - r, cx - r, cy + r);
+            g.DrawLine(&pen, cx - r, cy + r, cx + r, cy + r);
+            const REAL xs[3] = {cx - r * 0.42f, cx + r * 0.08f, cx + r * 0.58f};
+            const REAL hs[3] = {r * 0.72f, r * 1.35f, r * 0.95f};
+            for (int i = 0; i < 3; i++) g.DrawLine(&pen, xs[i], cy + r, xs[i], cy + r - hs[i]);
+            break;
+        }
+        case OI_APPS: {
+            for (int i = 0; i < 3; i++) {
+                const REAL yy = cy - r * 0.62f + i * r * 0.62f;
+                g.DrawLine(&pen, cx - r * 0.85f, yy, cx - r * 0.58f, yy);
+                g.DrawLine(&pen, cx - r * 0.3f, yy, cx + r * 0.85f, yy);
+            }
+            break;
+        }
+        case OI_GAUGE: {
+            g.DrawArc(&pen, cx - r, cy - r, r * 2, r * 2, 180.0f, 180.0f);
+            g.DrawLine(&pen, cx, cy, cx + r * 0.52f, cy - r * 0.58f);
+            SolidBrush dot(color);
+            g.FillEllipse(&dot, cx - sw * 0.7f, cy - sw * 0.7f, sw * 1.4f, sw * 1.4f);
+            break;
+        }
+        case OI_DRAG: {
+            g.DrawLine(&pen, cx - r, cy, cx + r, cy);
+            g.DrawLine(&pen, cx, cy - r, cx, cy + r);
+            g.DrawLine(&pen, cx - r, cy, cx - r * 0.62f, cy - r * 0.34f);
+            g.DrawLine(&pen, cx - r, cy, cx - r * 0.62f, cy + r * 0.34f);
+            g.DrawLine(&pen, cx + r, cy, cx + r * 0.62f, cy - r * 0.34f);
+            g.DrawLine(&pen, cx + r, cy, cx + r * 0.62f, cy + r * 0.34f);
+            g.DrawLine(&pen, cx, cy - r, cx - r * 0.34f, cy - r * 0.62f);
+            g.DrawLine(&pen, cx, cy - r, cx + r * 0.34f, cy - r * 0.62f);
+            g.DrawLine(&pen, cx, cy + r, cx - r * 0.34f, cy + r * 0.62f);
+            g.DrawLine(&pen, cx, cy + r, cx + r * 0.34f, cy + r * 0.62f);
+            break;
+        }
+        case OI_KEYS: {
+            const REAL kw = r * 1.9f, kh = r * 1.35f;
+            GraphicsPath path;
+            AddRoundRect(path, cx - kw * 0.5f, cy - kh * 0.5f, kw, kh, r * 0.32f);
+            g.DrawPath(&pen, &path);
+            g.DrawLine(&pen, cx - kw * 0.26f, cy + kh * 0.18f, cx + kw * 0.26f, cy + kh * 0.18f);
+            const REAL kx[3] = {cx - kw * 0.26f, cx - kw * 0.06f, cx + kw * 0.14f};
+            for (int i = 0; i < 3; i++) g.DrawLine(&pen, kx[i], cy - kh * 0.16f, kx[i] + kw * 0.1f, cy - kh * 0.16f);
+            break;
+        }
     }
-    DrawTextIn(g, L"Click anywhere to continue", F.smallBold, pal.accent, x, L.contentBottom - 24 * s, w, 20 * s,
+}
+
+// Splits `text` into wrapped lines that each fit `w` pixels.
+static std::vector<std::wstring> WrapTextLines(Graphics& g, const std::wstring& text, const Font& font, REAL w) {
+    std::vector<std::wstring> words;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && text[i] == L' ') i++;
+        size_t j = i;
+        while (j < text.size() && text[j] != L' ') j++;
+        if (j > i) words.push_back(text.substr(i, j - i));
+        i = j;
+    }
+    std::vector<std::wstring> lines;
+    std::wstring cur;
+    for (size_t k = 0; k < words.size(); k++) {
+        const std::wstring cand = cur.empty() ? words[k] : cur + L" " + words[k];
+        if (cur.empty() || MeasureText(g, cand, font).Width <= w) cur = cand;
+        else { lines.push_back(cur); cur = words[k]; }
+    }
+    if (!cur.empty()) lines.push_back(cur);
+    return lines;
+}
+
+// Word-wraps `text` into at most maxLines lines; the last line ellipsizes when it overflows.
+static REAL DrawWrappedText(Graphics& g, const std::wstring& text, const Font& font, const Color& color,
+                            REAL x, REAL y, REAL w, REAL lineH, int maxLines) {
+    if (text.empty() || w <= 4.0f || maxLines <= 0) return y;
+    const std::vector<std::wstring> lines = WrapTextLines(g, text, font, w);
+    const bool trunc = (int)lines.size() > maxLines;
+    const int n = std::min<int>((int)lines.size(), maxLines);
+    for (int k = 0; k < n; k++) {
+        DrawTextIn(g, lines[k], font, color, x, y, w, lineH, StringAlignmentNear, trunc && k == n - 1);
+        y += lineH;
+    }
+    return y;
+}
+
+// Full-window page: replaces the whole dashboard (header, tabs and footer) while the welcome
+// card or the shortcut sheet is open. Any click or Esc dismisses it.
+static void DrawOverlayCard(Graphics& g, const PopupLayout& L, const Palette& pal, const PopupFonts& F) {
+    const REAL s = L.s, W = L.W, H = L.H;
+    SolidBrush bg(pal.ground);
+    g.FillRectangle(&bg, RectF(0, 0, W, H));
+    GraphicsState clip = g.Save();
+    g.SetClip(RectF(0, 0, W, H));
+    const REAL x = L.m, w = std::max<REAL>(40 * s, W - 2 * x);
+    const bool welcome = g_showWelcome;
+
+    // Header: brand mark + eyebrow, big title, wrapped subtitle and a close button top-right.
+    REAL y = 22 * s;
+    const REAL markSz = 18 * s;
+    DrawBrandMark(g, x, y + (20 * s - markSz) * 0.5f, markSz, pal);
+    DrawTextIn(g, welcome ? L"GETTING STARTED" : L"REFERENCE", F.section, pal.accent, x + markSz + 8 * s, y,
+               std::max<REAL>(20 * s, w - markSz - 52 * s), 20 * s, StringAlignmentNear, true);
+    const RectF closeBtn = L.closeBtn;
+    DrawFlatIconBtn(g, closeBtn, g_anim.hover[HIT_CLOSE], g_anim.press[HIT_CLOSE], false, pal, s);
+    DrawCloseIcon(g, closeBtn.X + closeBtn.Width / 2.0f, closeBtn.Y + closeBtn.Height / 2.0f, 12 * s,
+                  MixColor(pal.muted, pal.text, g_anim.hover[HIT_CLOSE]), std::max<REAL>(1.5f, 1.5f * s));
+    y += 26 * s;
+    Font titleF = MakeResizedFont(g, F.bodyBold, 23.0f * s * TextScaleNow());
+    DrawFittedText(g, welcome ? L"Welcome to Tray Network Meter" : L"Keyboard shortcuts & gestures", titleF, pal.text, x, y,
+                   w, 32 * s, StringAlignmentNear, 0.0f, 0.66f);
+    y += 35 * s;
+    y = DrawWrappedText(g, welcome
+            ? L"Live network speed in your taskbar, with a dashboard for usage history, data caps and speed tests."
+            : L"Shortcuts work while the dashboard is open; pill gestures work from anywhere on the taskbar.",
+        F.small, pal.muted, x, y, w, 16 * s, 2);
+    y += 13 * s;
+    FillRoundRect(g, 0, y, W, 1.0f, 0.0f, pal.hairline);
+    const REAL bodyTop = y + 18 * s;
+
+    // Footer: hint on the left, confirmation button on the right.
+    const REAL btnW = 88 * s, btnH = 30 * s;
+    const RectF gotIt(W - L.m - btnW, H - L.m - btnH, btnW, btnH);
+    DrawFlatTextButton(g, gotIt, welcome ? L"Got it" : L"Close", true, pal.text, g_anim.hover[HIT_RESET],
+                       g_anim.press[HIT_RESET], pal, F.smallBold, s);
+    DrawTextIn(g, L"Click anywhere or press Esc to close", F.small, pal.faint, x,
+               gotIt.Y + (btnH - 20 * s) * 0.5f, std::max<REAL>(20 * s, w - btnW - 12 * s), 20 * s,
                StringAlignmentNear, true);
+    const REAL bodyBot = gotIt.Y - 12 * s;
+    const REAL bodyH = std::max<REAL>(0, bodyBot - bodyTop);
+
+    if (welcome) {
+        struct Feat { OverlayIcon icon; const wchar_t* title; const wchar_t* desc; };
+        static const Feat kFeats[] = {
+            {OI_PULSE, L"Live pill", L"Download and upload speed beside the tray. Click to open this dashboard."},
+            {OI_CHART, L"Today", L"Throughput for 60 seconds, 60 minutes or 24 hours, plus top apps and hourly use."},
+            {OI_APPS, L"Apps & history", L"Which apps use your connection, daily history, monthly totals and caps."},
+            {OI_GAUGE, L"Speed test", L"Download, upload, ping, jitter and loaded latency against public testers."},
+            {OI_DRAG, L"Move it", L"Drag the pill along the taskbar; double-click to reset the layout. Scroll to change views."},
+            {OI_KEYS, L"Shortcuts", L"Right-click for source, theme and restore internet. Press F1 for all keys."},
+        };
+        const int cols = 2, rows = 3;
+        const REAL ts = std::max<REAL>(1.0f, TextScaleNow());
+        const REAL gap = 10 * s;
+        const REAL cardW = (w - gap * (cols - 1)) / cols;
+        const REAL cardH = ClampFloat((bodyH - gap * (rows - 1)) / rows, 56.0f * s, 150.0f * s * ts);
+        const REAL gridH = cardH * rows + gap * (rows - 1);
+        const REAL gy = bodyTop + std::max<REAL>(0, (bodyH - gridH) * 0.5f);
+        Font featTitle = MakeResizedFont(g, F.bodyBold, 13.5f * s * TextScaleNow());
+        for (int i = 0; i < 6; i++) {
+            const int c = i % cols, r = i / cols;
+            const RectF card(x + c * (cardW + gap), gy + r * (cardH + gap), cardW, cardH);
+            DrawBentoCard(g, card, pal, s);
+            const REAL pad = 13 * s, iconSz = 16 * s, titleH = 18.0f * s * ts, lineH = 15.0f * s * ts;
+            const REAL txX = card.X + pad + iconSz + 10 * s;
+            const REAL txW = std::max<REAL>(20 * s, card.Width - (pad + iconSz + 10 * s) - pad);
+            const std::vector<std::wstring> lines = WrapTextLines(g, kFeats[i].desc, F.small, txW);
+            const int fit = std::max(1, (int)std::floor((card.Height - 2 * pad - titleH) / lineH));
+            const int show = std::min<int>((int)lines.size(), std::min(3, fit));
+            const REAL blockH = titleH + show * lineH;
+            const REAL by = card.Y + std::max<REAL>(pad, (card.Height - blockH) * 0.5f);
+            DrawOverlayIcon(g, kFeats[i].icon, card.X + pad + iconSz * 0.5f, by + titleH * 0.5f, iconSz, pal.accent,
+                            std::max<REAL>(1.3f, 1.4f * s));
+            DrawFittedText(g, kFeats[i].title, featTitle, pal.text, txX, by - 1 * s, txW, titleH,
+                           StringAlignmentNear, 0.0f, 0.85f);
+            const bool trunc = (int)lines.size() > show;
+            for (int k = 0; k < show; k++) {
+                DrawTextIn(g, lines[k], F.small, MixColor(pal.muted, pal.text, 0.35f), txX, by + titleH + k * lineH, txW,
+                           lineH, StringAlignmentNear, trunc && k == show - 1);
+            }
+        }
+    } else {
+        struct KeyRow { const wchar_t* key; const wchar_t* desc; const wchar_t* shortDesc; };
+        static const KeyRow kKeys[] = {
+            {L"Ctrl+Alt+N", L"Open or close the dashboard", L"Toggle dashboard"},
+            {L"Ctrl+Alt+P", L"Pause or resume tracking", L"Pause / resume"},
+            {L"Ctrl+Alt+S", L"Run a speed test", L"Run speed test"},
+            {L"1 \u2013 5", L"Switch tab", L"Switch tab"},
+            {L"\u2190 / \u2192", L"Previous or next tab", L"Prev / next tab"},
+            {L"F1", L"This shortcut sheet", L"Shortcut sheet"},
+            {L"Esc", L"Close the dashboard or sheet", L"Close dashboard"},
+            {L"Tab", L"Move focus (Shift+Tab goes back)", L"Move focus"},
+            {L"Enter / Space", L"Activate the focused control", L"Activate control"},
+            {L"Left / Right", L"Adjust a slider or choice", L"Adjust a value"},
+            {L"F3 / Ctrl+F", L"Search settings", L"Search settings"},
+        };
+        static const KeyRow kPill[] = {
+            {L"Click", L"Open or close the dashboard", L"Toggle dashboard"},
+            {L"Drag", L"Move the pill along the taskbar", L"Move the pill"},
+            {L"Long-press", L"Pause or resume tracking", L"Pause / resume"},
+            {L"Double-click", L"Reset pill and dashboard layout", L"Reset layout"},
+            {L"Wheel", L"Switch the pill view", L"Switch view"},
+            {L"Middle-click", L"Cycle the pill view", L"Cycle view"},
+            {L"Right-click", L"Views, pause, source, theme", L"Open pill menu"},
+            {L"Hover", L"Show details and Wi-Fi info", L"Details & Wi-Fi"},
+        };
+        const REAL gap = 14 * s;
+        const REAL cardW = (w - gap) / 2, cardH = std::max<REAL>(60 * s, bodyH);
+        auto drawPanel = [&](REAL px, const wchar_t* label, const KeyRow* rows, int n) {
+            const RectF card(px, bodyTop, cardW, cardH);
+            DrawBentoCard(g, card, pal, s);
+            const REAL pad = 16 * s;
+            DrawTextIn(g, label, F.section, pal.muted, card.X + pad, card.Y + pad - 2 * s, card.Width - 2 * pad, 14 * s,
+                       StringAlignmentNear, true);
+            const REAL rowsTop = card.Y + pad + 20 * s;
+            const REAL rowsH = card.GetBottom() - pad - rowsTop;
+            const REAL innerW = card.Width - 2 * pad;
+            const REAL chipW = std::min<REAL>(96.0f * s, innerW * 0.44f);
+            const REAL step = ClampFloat(rowsH / (REAL)std::max(1, n), 16.0f * s, 34.0f * s);
+            const REAL rowsY = rowsTop + std::max<REAL>(0, (rowsH - step * n) * 0.5f);
+            const REAL chipH = std::min<REAL>(22.0f * s, step - 3.0f * s);
+            const REAL descW = std::max<REAL>(10 * s, innerW - chipW - 10 * s);
+            const bool longDesc = descW >= 190.0f * s;
+            for (int i = 0; i < n; i++) {
+                const REAL ry = rowsY + i * step, cy = ry + step * 0.5f;
+                const RectF chip(card.X + pad, cy - chipH * 0.5f, chipW, chipH);
+                FillRoundRect(g, chip.X, chip.Y, chip.Width, chip.Height, 5.0f * s, pal.surface2);
+                StrokeRoundRect(g, chip.X + 0.5f, chip.Y + 0.5f, chip.Width - 1.0f, chip.Height - 1.0f, 5.0f * s,
+                                pal.hairline, 1.0f);
+                DrawFittedText(g, rows[i].key, F.monoSmall, pal.text, chip.X, chip.Y, chip.Width, chip.Height,
+                               StringAlignmentCenter, 6.0f * s, 0.66f);
+                DrawTextIn(g, longDesc ? rows[i].desc : rows[i].shortDesc, F.small, MixColor(pal.muted, pal.text, 0.38f),
+                           card.X + pad + chipW + 10 * s, ry, descW, step, StringAlignmentNear, true);
+            }
+        };
+        drawPanel(x, L"KEYBOARD", kKeys, (int)(sizeof(kKeys) / sizeof(kKeys[0])));
+        drawPanel(x + cardW + gap, L"PILL & MOUSE", kPill, (int)(sizeof(kPill) / sizeof(kPill[0])));
+    }
     g.Restore(clip);
 }
 
@@ -200,7 +384,6 @@ static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& 
             DrawPopupTabContent(g, L, pal, F, set, live, g_tab);
         }
         g.ResetTransform();
-        if (OverlayOpen()) DrawOverlayCard(g, L, pal, F);
     }
 
     Color srcFill = MixColor(pal.surface, pal.surfaceHover, g_anim.hover[HIT_SOURCE]);
@@ -242,6 +425,8 @@ static void DrawPopupContent(Graphics& g, const PopupLayout& L, const Settings& 
         g.FillEllipse(&tb, tx + 13 * s, ty + th / 2.0f - 3.5f * s, 7 * s, 7 * s);
         DrawTextIn(g, g_anim.toastText, F.smallBold, WithAlpha(pal.text, ta), tx + 27 * s, ty, tw - 38 * s, th, StringAlignmentNear, true);
     }
+    // The welcome card / shortcut sheet is a full-window page drawn over the whole dashboard.
+    if (OverlayOpen()) DrawOverlayCard(g, L, pal, F);
 }
 
 // Back buffer for the dashboard: one full-client-size memory DC/bitmap is kept while the
@@ -418,38 +603,14 @@ static void SavePopupPosition(HWND hwnd) {
     Wh_SetIntValue(L"PopupY", by);
 }
 
-// Back to the default docked placement and default size. Called by the widget double-click,
-// the context menu entry and the in-app reset: the saved position and size are forgotten and
-// a dashboard that is open right now is re-opened at the default spot.
-static void ResetPopupPlacement() {
-    g_popupBaseW = 0; g_popupBaseH = 0;
-    g_popupHasPos = false; g_popupPosX = 0; g_popupPosY = 0;
-    Wh_SetIntValue(L"PopupX", 0);
-    Wh_SetIntValue(L"PopupY", 0);
-    Wh_SetIntValue(L"PopupW", 0);
-    Wh_SetIntValue(L"PopupH", 0);
-    HWND popup = g_hPopup.load();
-    HWND widget = g_hWidget.load();
-    if (popup && widget && g_popupVisible) {
-        // Re-open right away so the reset is visible without closing the dashboard.
-        g_popupVisible = false;
-        g_popupHiddenAt = 0;
-        TogglePopup(widget);
-    }
-}
-
-// Set by a click on the pill's test-result flash so the dashboard opens straight on Speed.
-static int g_openTabOverride = -1;
-
-static void TogglePopup(HWND widget) {
-    HWND popup = g_hPopup.load();
-    if (!popup) return;
-    if (g_popupVisible) { g_openTabOverride = -1; ClosePopupByUser(); return; }
-    if (g_popupHiddenAt && GetTickCount64() - g_popupHiddenAt < 250) return;
-
+// Computes where the dashboard window should sit and how big it should be: the user's dragged
+// position when it still touches this monitor, otherwise docked near the pill (or near the
+// notification area when the pill is hidden). Sets *outX/Y to the window top-left.
+static void ComputePopupPlacement(HWND popup, HWND widget, int* outX, int* outY, int* outW, int* outH) {
     TaskbarInfo tb; bool haveTaskbar = GetTaskbarInfo(&tb);
     double scale = GetScaleForWindow(widget);
-    HMONITOR monitor = MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST);
+    if (scale <= 0.1) scale = 1.0;
+    HMONITOR monitor = widget ? MonitorFromWindow(widget, MONITOR_DEFAULTTONEAREST) : nullptr;
     MONITORINFO mi{sizeof(mi)};
     if (!monitor || !GetMonitorInfoW(monitor, &mi)) { mi.rcMonitor = {0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)}; mi.rcWork = mi.rcMonitor; }
 
@@ -459,7 +620,8 @@ static void TogglePopup(HWND widget) {
     int minW = std::min(maxW, (int)lround(kPopupMinW * scale)), minH = std::min(maxH, (int)lround(kPopupMinH * scale));
     int w = ClampInt((int)lround(baseW * scale), minW, maxW);
     int h = ClampInt((int)lround(baseH * scale), minH, maxH);
-    RECT widgetRect{}; GetWindowRect(widget, &widgetRect);
+    RECT widgetRect{};
+    if (widget) GetWindowRect(widget, &widgetRect);
 #ifdef TNM_STANDALONE
     if (!widget || !IsWindowVisible(widget) || IsRectEmpty(&widgetRect)) {
         // Pill hidden (tray icon is the way in): dock the dashboard near the notification area.
@@ -484,7 +646,7 @@ static void TogglePopup(HWND widget) {
     // The popup is resizable (WS_THICKFRAME): convert the client size to a window rect.
     int winW = w, winH = h, offX = 0, offY = 0;
     RECT frame{};
-    if (AdjustPopupWindowRect(popup, w, h, &frame)) {
+    if (popup && AdjustPopupWindowRect(popup, w, h, &frame)) {
         winW = frame.right - frame.left; winH = frame.bottom - frame.top; offX = frame.left; offY = frame.top;
     }
     // A position the user dragged the dashboard to is restored when it still touches this
@@ -505,6 +667,40 @@ static void TogglePopup(HWND widget) {
         y = ClampInt(y + offY, mi.rcMonitor.top, std::max(mi.rcMonitor.top, mi.rcMonitor.bottom - winH));
     }
     g_popupOpenX = x; g_popupOpenY = y;
+    *outX = x; *outY = y; *outW = winW; *outH = winH;
+}
+
+// Back to the default docked placement and default size. Called by the widget double-click,
+// the context menu entry and the in-app reset: the saved position and size are forgotten and
+// an open dashboard is moved to the default spot in place (no close/reopen flicker).
+static void ResetPopupPlacement() {
+    g_popupBaseW = 0; g_popupBaseH = 0;
+    g_popupHasPos = false; g_popupPosX = 0; g_popupPosY = 0;
+    Wh_SetIntValue(L"PopupX", 0);
+    Wh_SetIntValue(L"PopupY", 0);
+    Wh_SetIntValue(L"PopupW", 0);
+    Wh_SetIntValue(L"PopupH", 0);
+    HWND popup = g_hPopup.load();
+    HWND widget = g_hWidget.load();
+    if (popup && g_popupVisible) {
+        int x = 0, y = 0, w = 0, h = 0;
+        ComputePopupPlacement(popup, widget, &x, &y, &w, &h);
+        SetWindowPos(popup, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+        InvalidateRect(popup, nullptr, TRUE);
+    }
+}
+
+// Set by a click on the pill's test-result flash so the dashboard opens straight on Speed.
+static int g_openTabOverride = -1;
+
+static void TogglePopup(HWND widget) {
+    HWND popup = g_hPopup.load();
+    if (!popup) return;
+    if (g_popupVisible) { g_openTabOverride = -1; ClosePopupByUser(); return; }
+    if (g_popupHiddenAt && GetTickCount64() - g_popupHiddenAt < 250) return;
+
+    int x = 0, y = 0, winW = 0, winH = 0;
+    ComputePopupPlacement(popup, widget, &x, &y, &winW, &winH);
 
     g_hoverBucket = -1; g_hoverRow = -1; g_pinnedBucket = -1; g_hoveredHit = HIT_NONE; g_pressedHit = HIT_NONE;
     g_kbFocus = -1;

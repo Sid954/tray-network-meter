@@ -30,6 +30,13 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 }
                 return 0;
             }
+            if (wParam == IDT_WIDGET_CLICKWAIT) {
+                // The click arrived while the dashboard was open: close it now that no second
+                // click came. A double-click cancels this timer and resets the layout instead.
+                KillTimer(hwnd, IDT_WIDGET_CLICKWAIT);
+                if (g_popupVisible) TogglePopup(hwnd);
+                return 0;
+            }
             if (wParam == IDT_WIDGET_LONGPRESS) {
                 // Long-press on the pill (600 ms without moving off it) toggles pause tracking.
                 KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
@@ -105,8 +112,11 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         }
         case WM_MOUSELEAVE:
-            KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
-            g_widgetHovered = false; g_widgetPressed = false; g_widgetLongPressFired = false; g_widgetDblReset = false;
+            g_widgetHovered = false;
+            if (!g_widgetDragging) {
+                KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
+                g_widgetPressed = false; g_widgetLongPressFired = false; g_widgetDblReset = false;
+            }
             HideCustomTooltip();
             g_widgetLastHoverTick = GetTickCount64();
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
@@ -126,17 +136,30 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             SetTimer(hwnd, IDT_WIDGET_LONGPRESS, 600, nullptr);
             return 0;
         }
-        case WM_LBUTTONDBLCLK:
-            // Double-click on the pill: forget the dragged dashboard position and size and
-            // snap back to the default docked spot (the dashboard stays open if it was open).
+        case WM_LBUTTONDBLCLK: {
+            // Double-click on the pill: restore the default layout (pill offset, dashboard
+            // position and size) and keep the dashboard open with a confirmation toast. The
+            // first click of the double-click may already have closed the dashboard, so reopen
+            // it rather than leaving it hidden.
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
+            KillTimer(hwnd, IDT_WIDGET_CLICKWAIT);
             g_widgetLongPressFired = false;
             g_widgetDblReset = true;
+            g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
             HideCustomTooltip();
             g_widgetPressed = true;
             g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
+            Wh_SetIntValue(L"LiveOffsetX", Wh_GetIntSetting(L"Placement.OffsetX"));
+            Wh_SetIntValue(L"LiveOffsetY", Wh_GetIntSetting(L"Placement.OffsetY"));
             ResetPopupPlacement();
+            g_popupHiddenAt = 0;  // bypass the click debounce: the first click of the double-click closed it
+            if (!g_popupVisible) TogglePopup(hwnd);
+            WhTool_ModSettingsChanged();
+            if (g_popupVisible) {
+                if (HWND popup = g_hPopup.load()) TriggerToast(popup, L"Default layout restored", true, 2.4f);
+            }
             return 0;
+        }
         case WM_LBUTTONUP:
             if (g_widgetPressed) {
                 KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
@@ -144,11 +167,13 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 g_widgetLongPressFired = false; g_widgetDblReset = false; g_widgetDragging = false;
                 g_widgetPressed = false; g_widgetAnimTick = GetTickCount64(); SetTimer(hwnd, IDT_WIDGET_ANIM, 16, nullptr);
                 if (dragged) {
-                    if (GetCapture() == hwnd) ReleaseCapture();
+                    // Capture the drag delta before ReleaseCapture(): WM_CAPTURECHANGED resets the
+                    // drag state, which used to zero the offset and snap the pill straight back.
                     const double sc = GetScaleForWindow(hwnd) > 0.0 ? GetScaleForWindow(hwnd) : 1.0;
                     const int ox = ClampInt(g_dragBaseOffX + (int)lround((double)g_dragOffsetX / sc), -2000, 2000);
                     const int oy = ClampInt(g_dragBaseOffY + (int)lround((double)g_dragOffsetY / sc), -200, 200);
                     g_dragOffsetX = 0; g_dragOffsetY = 0;
+                    if (GetCapture() == hwnd) ReleaseCapture();
                     Wh_SetIntValue(L"LiveOffsetX", ox);
                     Wh_SetIntValue(L"LiveOffsetY", oy);
                     WhTool_ModSettingsChanged();
@@ -156,12 +181,19 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
                 } else if (!longPress && !dblReset) {
                     // A click on the speed-test / ping result flash opens the dashboard on Speed.
                     if (WidgetTestResultFlashActive()) g_openTabOverride = (int)PopupTab::Speed;
-                    TogglePopup(hwnd);
+                    if (g_popupVisible) {
+                        // Closing waits out the double-click interval; WM_LBUTTONDBLCLK cancels
+                        // the pending close and restores the default layout instead.
+                        SetTimer(hwnd, IDT_WIDGET_CLICKWAIT, GetDoubleClickTime(), nullptr);
+                    } else {
+                        TogglePopup(hwnd);
+                    }
                 }
             }
             return 0;
         case WM_CAPTURECHANGED:
             KillTimer(hwnd, IDT_WIDGET_LONGPRESS);
+            KillTimer(hwnd, IDT_WIDGET_CLICKWAIT);
             g_widgetLongPressFired = false; g_widgetDblReset = false;
             if (g_widgetDragging || g_dragOffsetX || g_dragOffsetY) {
                 g_widgetDragging = false; g_dragOffsetX = 0; g_dragOffsetY = 0;
@@ -213,6 +245,7 @@ static LRESULT CALLBACK WidgetWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             if (HWND popup = g_hPopup.load()) { UpdatePopupAppearance(popup); InvalidateRect(popup, nullptr, FALSE); }
             return 0;
         case WM_DESTROY:
+            KillTimer(hwnd, IDT_WIDGET_CLICKWAIT);
             g_hWidget.store(nullptr);
             g_embedded.store(false);
             g_widgetPaintKeyValid = false;

@@ -3,7 +3,7 @@
 # The three files (version / installer / defaultLocale) are ready to drop into a
 # microsoft/winget-pkgs pull request under manifests\s\Sid\TrayNetworkMeter\<ver>\.
 param(
-    [string]$Version = "1.3.0",
+    [string]$Version = "1.3.1",
     [string]$Setup = "",
     [string]$OutDir = "",
     [string]$Repo = "Sid954/tray-network-meter"

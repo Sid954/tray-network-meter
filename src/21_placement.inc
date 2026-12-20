@@ -170,7 +170,9 @@ static void RepositionWidget(HWND hwnd) {
     if (shouldHide || !ComputeWidgetPosition(hwnd, &x, &y, &w, &h, &eff)) {
         HideCustomTooltip();
         if (IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_HIDE);
-        HidePopupIfVisible();
+        // A pill hidden on purpose (or missing its taskbar) must not close a dashboard that was
+        // opened from the tray icon: only a fullscreen app pushes the dashboard away.
+        if (g_fullscreenHidden) HidePopupIfVisible();
 #ifdef TNM_STANDALONE
         TNM_TraySetVisible(true);  // pill can't show: the tray icon is the way in
 #endif

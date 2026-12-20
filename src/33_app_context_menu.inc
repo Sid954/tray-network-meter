@@ -736,6 +736,7 @@ static void HandlePopupWheel(HWND hwnd, short delta, int screenX, int screenY) {
 
 static bool PopupPointIsInteractive(HWND hwnd, const POINT& pt) {
     PopupLayout L = BuildPopupLayout(hwnd);
+    if (OverlayOpen()) return HitRect(L.closeBtn, pt);
     if (PopupHitTest(L, pt) != HIT_NONE) return true;
     if (g_tab == PopupTab::Today && !g_showSettings && HitRect(L.todayPlot, pt)) return true;   // click pins a bucket
     if (g_tab == PopupTab::Apps && HitRect(L.appListView, pt)) return g_hoverRow >= 0;
@@ -750,6 +751,21 @@ static void HandleUpdateWm(HWND hwnd);  // 38_updater.inc: update notification t
 static LRESULT CALLBACK PopupWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_ERASEBKGND: return 1;
+        case WM_NCHITTEST: {
+            // The dashboard has no title bar: the header band drags the window to any location
+            // (the frame's resize borders still win at the edges; tabs and buttons stay clickable).
+            const LRESULT base = DefWindowProcW(hwnd, msg, wParam, lParam);
+            if (base != HTCLIENT) return base;
+            POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+            ScreenToClient(hwnd, &pt);
+            PopupLayout L = BuildPopupLayout(hwnd);
+            const REAL band = OverlayOpen() ? 46.0f * L.s : L.headerBottom;
+            if (pt.y < 0 || pt.y >= (LONG)std::ceil(band)) return HTCLIENT;
+            bool control = HitRect(L.closeBtn, pt) || HitRect(L.pinBtn, pt) || HitRect(L.pauseBtn, pt) ||
+                           HitRect(L.settingsBtn, pt);
+            for (int i = 0; i < kPopupTabCount && !control; i++) control = HitRect(L.tabs[i], pt);
+            return control ? HTCLIENT : HTCAPTION;
+        }
         case WM_PAINT: PaintPopup(hwnd); return 0;
         case WM_GETMINMAXINFO: {
             // Resizable dashboard: minimum usable client size scaled by DPI, maximum = monitor work area.

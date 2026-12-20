@@ -17,6 +17,7 @@ static const wchar_t* kTooltipClass = L"WhTrayNetworkMeterTooltip";
 #define IDT_WIDGET_ANIM 2
 #define IDT_WIDGET_PULSE 3
 #define IDT_WIDGET_LONGPRESS 5
+#define IDT_WIDGET_CLICKWAIT 7  // deferred single-click close so a double-click never flickers shut
 #define IDT_TOOLTIP_DELAY 6  // was 3, which collided with IDT_WIDGET_PULSE and swallowed the hover tooltip
 #define IDT_TOOLTIP_ANIM 4
 #define IDT_POPUP_DISMISS 10

@@ -137,6 +137,11 @@ int main() {
 
     g_textScalePct.store(envInt(L"PROBE_TXT", 115));
     g_showSettings = false;
+    {
+        const std::wstring overlay = envStr(L"PROBE_OVERLAY", L"");
+        g_showWelcome = overlay == L"welcome";
+        g_showShortcuts = overlay == L"shortcuts";
+    }
     g_tab = PopupTab::Today;
     g_todaySubView = 1; g_todayRange = 1;
     g_dailySubView = 0; g_dailyRange = 7; g_selectedDay = today;
