@@ -9,7 +9,7 @@
 # .\data) and starts the app. Needs Windhawk's clang (same toolchain as the standalone build).
 param(
     [string]$Exe = "",
-    [string]$Version = "1.2.0",
+    [string]$Version = "1.2.1",
     [string]$Out = "",
     [string]$Compiler = 'C:\Program Files\Windhawk\Compiler\bin\clang++.exe'
 )

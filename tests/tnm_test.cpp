@@ -13,6 +13,7 @@ struct AppResolverTestAccess {
     static ULONGLONG SvcAt(const AppResolver& r) { return r.m_svcAt; }
     static ULONGLONG ProcsAt(const AppResolver& r) { return r.m_procsAt; }
     static void SetSockAt(AppResolver& r, ULONGLONG v) { r.m_socketsAt = v; }
+    static void SetSvcAt(AppResolver& r, ULONGLONG v) { r.m_svcAt = v; }
     static void SetProcsAt(AppResolver& r, ULONGLONG v) { r.m_procsAt = v; }
     static void SetProcName(AppResolver& r, DWORD pid, const std::wstring& n) { r.m_procNames[pid] = n; }
     static void SeedPidCache(AppResolver& r, DWORD pid, const ProcCacheEntry& e) { r.m_pidCache[pid] = e; }
@@ -4817,12 +4818,16 @@ static void TestRound22() {
         CHECK(AppResolverTestAccess::SockAt(r) == ts && AppResolverTestAccess::SvcAt(r) == tv &&
               AppResolverTestAccess::ProcsAt(r) == tp);
         // Only the socket table is due: services and processes stay on the cached snapshot.
-        // Make sure the clock advances at least 1 ms so the refreshed timestamp differs from ts.
-        Sleep(2);
-        AppResolverTestAccess::SetSockAt(r, GetTickCount64() - AppResolver::kSockCacheMs - 5);
+        // Wait for the tick counter to move past ts, then pin the meta timestamps fresh so the
+        // check is deterministic however long the earlier collection took.
+        for (int w = 0; w < 50 && GetTickCount64() <= ts; w++) Sleep(1);
+        const ULONGLONG fresh = GetTickCount64();
+        AppResolverTestAccess::SetSvcAt(r, fresh);
+        AppResolverTestAccess::SetProcsAt(r, fresh);
+        AppResolverTestAccess::SetSockAt(r, fresh - AppResolver::kSockCacheMs - 5);
         r.ResolveTick(pb, 1000, false);
-        CHECK(AppResolverTestAccess::SockAt(r) != ts && AppResolverTestAccess::SvcAt(r) == tv &&
-              AppResolverTestAccess::ProcsAt(r) == tp);
+        CHECK(AppResolverTestAccess::SockAt(r) > ts && AppResolverTestAccess::SvcAt(r) == fresh &&
+              AppResolverTestAccess::ProcsAt(r) == fresh);
         // Stale PID reuse: the cached entry carries the right exe name but a stale path, and
         // the previous process snapshot has a different image name for this PID. The refresh
         // must drop the cache entry and resolve the new process instead of keeping the path.
@@ -4885,6 +4890,20 @@ static void TestUpdater() {
     CHECK(UpdateFindAssetUrl(json, "TRAYNETWORKMETER-SETUP-9.9.9.EXE", url) && url.find("Setup-9.9.9") != std::string::npos);
     CHECK(UpdateFindAssetUrl(json, "TrayNetworkMeter-9.9.9-Portable.exe", url) && url.find("Portable") != std::string::npos);
     CHECK(!UpdateFindAssetUrl(json, "TrayNetworkMeter-Setup-1.2.0.exe", url) && url.empty());
+
+    // Latest-release redirect / page tag extraction and deterministic asset URL
+    {
+        std::string tag;
+        CHECK(UpdateExtractReleaseTag("https://github.com/Sid954/tray-network-meter/releases/tag/v1.2.0", tag) && tag == "v1.2.0");
+        CHECK(UpdateExtractReleaseTag("<a href=\"/Sid954/tray-network-meter/releases/tag/v2.0.1\">x</a>", tag) && tag == "v2.0.1");
+        CHECK(UpdateExtractReleaseTag("https://github.com/x/y/releases/tag/v1.2.0-rc1", tag) && tag == "v1.2.0-rc1");
+        CHECK(!UpdateExtractReleaseTag("https://github.com/x/y/releases/latest", tag) && tag.empty());
+        CHECK(!UpdateExtractReleaseTag("/releases/tag/notaversion", tag) && tag.empty());
+        CHECK(UpdateReleaseDownloadUrl("v1.2.0", L"TrayNetworkMeter-Setup-1.2.0.exe") ==
+              L"https://github.com/Sid954/tray-network-meter/releases/download/v1.2.0/TrayNetworkMeter-Setup-1.2.0.exe");
+        CHECK(UpdateReleaseDownloadUrl("v9.9.9", L"tray-network-meter.wh.cpp") ==
+              L"https://github.com/Sid954/tray-network-meter/releases/download/v9.9.9/tray-network-meter.wh.cpp");
+    }
 
     // Asset names per edition
     CHECK(UpdateAssetName(UpdateEdition::Installed, L"1.2.0") == L"TrayNetworkMeter-Setup-1.2.0.exe");

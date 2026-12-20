@@ -13,7 +13,7 @@
 ; ===========================================================================
 
 #ifndef MyVersion
-  #define MyVersion "1.2.0"
+  #define MyVersion "1.2.1"
 #endif
 #ifndef MyExe
   #define MyExe "..\dist\TrayNetworkMeter.exe"

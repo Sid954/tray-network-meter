@@ -83,14 +83,14 @@ Download from the [Releases](../../releases/latest) page. The builds are not cod
 
 ### Installer (recommended)
 
-1. Download **`TrayNetworkMeter-Setup-1.2.0.exe`** and run it.
+1. Download **`TrayNetworkMeter-Setup-1.2.1.exe`** and run it.
 2. Choose *Start with Windows* and *Desktop shortcut* if you want them (both on by default) and click **Install**.
 
 No administrator rights needed. Uninstall from **Settings > Apps**.
 
 ### Portable
 
-Download **`TrayNetworkMeter-1.2.0-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
+Download **`TrayNetworkMeter-1.2.1-Portable.exe`**, put it in any folder you can write to (or a USB drive) and run it. It extracts next to itself and keeps your settings and history in `.\data` beside the exe, so you can move the folder anywhere.
 
 ### Windhawk mod
 
@@ -140,8 +140,8 @@ Requires Windows 10/11 x64, PowerShell 5.1+, [Windhawk](https://windhawk.net/) (
 ```powershell
 .\build.ps1                    # src\*.inc -> tray-network-meter.wh.cpp (Windhawk mod source)
 .\build_standalone.ps1         # -> dist\TrayNetworkMeter.exe
-.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.2.0-Portable.exe
-.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.2.0.exe
+.\packaging\make_portable.ps1  # -> dist\TrayNetworkMeter-1.2.1-Portable.exe
+.\installer\make_installer.ps1 # -> dist\TrayNetworkMeter-Setup-1.2.1.exe
 .\release.ps1 -Publish         # build all three and publish a GitHub release (needs gh auth login)
 ```
 

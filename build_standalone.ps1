@@ -12,7 +12,7 @@ param(
 # Steps:
 #   1. build.ps1          amalgamates src\*.inc -> tray-network-meter.wh.cpp
 #   2. make_resource.ps1  icon (from the brand-mark shapes), PerMonitorV2 manifest,
-#                         VERSIONINFO 1.2.0 -> standalone\build\tnm.res.obj
+#                         VERSIONINFO 1.2.1 -> standalone\build\tnm.res.obj
 #   3. clang++            compiles standalone\tnm_app.cpp (shim + mod source with
 #                         TNM_STANDALONE + host) and links the resource object
 # Output: <OutDir>\TrayNetworkMeter.exe (static CRT, system DLLs only); default is dist\.
@@ -33,7 +33,7 @@ if (!$NoAmalgamate) {
 }
 
 $resObj = Join-Path $root 'standalone\build\tnm.res.obj'
-& "$root\standalone\make_resource.ps1" -Out $resObj -Version '1.2.0'
+& "$root\standalone\make_resource.ps1" -Out $resObj -Version '1.2.1'
 if (!(Test-Path $resObj)) { throw "resource object missing: $resObj" }
 
 if (!(Test-Path $OutDir)) { New-Item -ItemType Directory -Force $OutDir | Out-Null }
@@ -44,7 +44,7 @@ $src = Join-Path $root 'standalone\tnm_app.cpp'
 $args = @(
     '-std=c++23', '-O2', '-municode', '-mwindows', '-static',
     '-DUNICODE', '-D_UNICODE', '-DWINVER=0x0A00', '-D_WIN32_WINNT=0x0A00', '-D_WIN32_IE=0x0A00', '-DNTDDI_VERSION=0x0A000008',
-    '-DTNM_STANDALONE=1', '-DWH_MOD_ID=L\"local@tray-network-meter\"', '-DWH_MOD_VERSION=L\"1.2.0\"',
+    '-DTNM_STANDALONE=1', '-DWH_MOD_ID=L\"local@tray-network-meter\"', '-DWH_MOD_VERSION=L\"1.2.1\"',
     '-ffp-exception-behavior=maytrap',
     '-Wno-unneeded-internal-declaration', '-Wno-deprecated-declarations',
     '-target', 'x86_64-w64-mingw32',

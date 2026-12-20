@@ -1,7 +1,7 @@
 # Tray Network Meter — project guide
 
 ## What this is
-A Windhawk tray mod (and, from the same source, a standalone `TrayNetworkMeter.exe` v1.2.0)
+A Windhawk tray mod (and, from the same source, a standalone `TrayNetworkMeter.exe` v1.2.1)
 that shows live network speed in the taskbar (pill widget) plus a GDI+ dashboard popup with
 five tabs: **Today | Apps | Daily | Monthly | Speed**, a Settings page, and a tray tooltip.
 
@@ -31,7 +31,7 @@ overrides the default Windhawk clang path).
 
 Packaging replaces the old script installer (`install.ps1` / `uninstall.ps1`, removed):
 - `installer\TrayNetworkMeter.iss` + `installer\make_installer.ps1` build the per-user Inno
-  Setup 6 installer `dist\TrayNetworkMeter-Setup-1.2.0.exe`. AppId
+  Setup 6 installer `dist\TrayNetworkMeter-Setup-1.2.1.exe`. AppId
   `{{8E5B6C1D-2F4A-4C7B-9D3E-5A6F7B8C9D01}`, `PrivilegesRequired=lowest`, installs to
   `%LOCALAPPDATA%\Programs\TrayNetworkMeter\`, tasks `autostart` (HKCU `Run`, delete on
   uninstall) + `desktopicon`, Start Menu icon always, `LICENSE` next to the exe. Setup asks a
@@ -39,7 +39,7 @@ Packaging replaces the old script installer (`install.ps1` / `uninstall.ps1`, re
   the `Local\TrayNetworkMeter-single` mutex (up to 10 s) before install/uninstall. User data
   in `%LOCALAPPDATA%\TrayNetworkMeter\` is never touched.
 - `packaging\portable_stub.cpp` + `packaging\make_portable.ps1` build the self-extracting
-  portable `dist\TrayNetworkMeter-1.2.0-Portable.exe`. It embeds `TrayNetworkMeter.exe`,
+  portable `dist\TrayNetworkMeter-1.2.1-Portable.exe`. It embeds `TrayNetworkMeter.exe`,
   `LICENSE` and a short `README.txt` as `RT_RCDATA` 101/102/103 and the app icon/version
   info; on launch it extracts to `<own folder>\<own stem>\`, writes the `portable` marker and
   starts the exe. A `portable` file next to the exe makes `StorageDir()` return `.\data`

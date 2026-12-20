@@ -7,7 +7,7 @@
 #define TNM_STANDALONE 1
 #define TNM_PROBE_GRANT_STATE 1
 #define WH_MOD_ID L"tray-network-meter"
-#define WH_MOD_VERSION L"1.2.0"
+#define WH_MOD_VERSION L"1.2.1"
 #include "standalone/tnm_shim.h"
 void TNM_TraySetVisible(bool) {}
 void TNM_UiThreadExiting() {}

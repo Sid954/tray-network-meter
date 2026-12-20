@@ -16,6 +16,10 @@
 // immediately. Real status text only: no number tweening or count-up.
 
 static const wchar_t* kUpdateApiUrl = L"https://api.github.com/repos/Sid954/tray-network-meter/releases/latest";
+// Primary check: github.com/releases/latest answers with a 302 to /releases/tag/<tag> and has
+// no anonymous rate limit (the REST API allows only 60 requests per hour per IP).
+static const wchar_t* kUpdateLatestUrl = L"https://github.com/Sid954/tray-network-meter/releases/latest";
+static const wchar_t* kUpdateDownloadBase = L"https://github.com/Sid954/tray-network-meter/releases/download";
 static const int kUpdateCheckIntervalSec = 24 * 60 * 60;
 
 enum class UpdatePhase { Idle = 0, Checking, Downloading, Ready, Applying, UpToDate, Failed };
@@ -414,12 +418,13 @@ static bool UpdateSendGet(HINTERNET session, const std::wstring& url, bool api, 
     return true;
 }
 
-static bool UpdateHttpGetText(HINTERNET session, const std::wstring& url, std::string& body, std::wstring& err) {
+static bool UpdateHttpGetText(HINTERNET session, const std::wstring& url, std::string& body, std::wstring& err, int* statusOut = nullptr) {
     body.clear();
     HINTERNET connect = nullptr, req = nullptr;
     if (!UpdateSendGet(session, url, true, connect, req, err)) return false;
     bool ok = false;
     const int status = UpdateResponseStatus(req);
+    if (statusOut) *statusOut = status;
     if (status != 200) {
         err = L"update server returned " + std::to_wstring(status);
     } else {
@@ -476,6 +481,119 @@ static bool UpdateDownloadFile(HINTERNET session, const std::wstring& url, const
     return ok;
 }
 
+// Finds a release tag in a Location header or a releases page ("/releases/tag/v1.2.0").
+static bool UpdateExtractReleaseTag(const std::string& text, std::string& tag) {
+    tag.clear();
+    const std::string marker = "/releases/tag/";
+    size_t pos = 0;
+    while ((pos = text.find(marker, pos)) != std::string::npos) {
+        const size_t start = pos + marker.size();
+        size_t end = start;
+        while (end < text.size()) {
+            const unsigned char ch = (unsigned char)text[end];
+            if (isalnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == '+') end++;
+            else break;
+        }
+        if (end > start) {
+            bool hasDigit = false;
+            for (size_t i = start; i < end; i++)
+                if (isdigit((unsigned char)text[i])) { hasDigit = true; break; }
+            if (hasDigit) {
+                tag = text.substr(start, end - start);
+                return true;
+            }
+        }
+        pos = start;
+    }
+    return false;
+}
+
+// Asset URL for a tag: releases/download/<tag>/<assetName>.
+static std::wstring UpdateReleaseDownloadUrl(const std::string& tag, const std::wstring& assetName) {
+    std::wstring url = kUpdateDownloadBase;
+    url += L"/";
+    url += UpdateWidenAscii(tag);
+    url += L"/";
+    url += assetName;
+    return url;
+}
+
+static std::string UpdateNarrowAscii(const std::wstring& w) {
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t c : w) s.push_back(c < 128 ? (char)c : '?');
+    return s;
+}
+
+// Latest release tag via the /releases/latest redirect (no API quota). When something follows
+// the redirect for us (status 200) the releases page body is searched for /releases/tag/.
+static bool UpdateGetLatestTag(std::string& tag, std::wstring& err) {
+    tag.clear();
+    err.clear();
+    HINTERNET session = UpdateOpenSession();
+    if (!session) { err = L"WinHTTP unavailable"; return false; }
+    URL_COMPONENTS uc{};
+    uc.dwStructSize = sizeof(uc);
+    uc.dwHostNameLength = (DWORD)-1;
+    uc.dwUrlPathLength = (DWORD)-1;
+    uc.dwExtraInfoLength = (DWORD)-1;
+    HINTERNET connect = nullptr, req = nullptr;
+    bool ok = false;
+    int status = 0;
+    if (!WinHttpCrackUrl(kUpdateLatestUrl, (DWORD)wcslen(kUpdateLatestUrl), 0, &uc)) {
+        err = L"bad update URL";
+    } else {
+        const std::wstring host(uc.lpszHostName, uc.dwHostNameLength);
+        std::wstring path(uc.lpszUrlPath, uc.dwUrlPathLength);
+        if (uc.dwExtraInfoLength > 0) path.append(uc.lpszExtraInfo, uc.dwExtraInfoLength);
+        connect = WinHttpConnect(session, host.c_str(), uc.nPort, 0);
+        if (!connect) {
+            err = L"could not connect";
+        } else {
+            req = WinHttpOpenRequest(connect, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                     uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+            if (!req) {
+                err = L"could not open a request";
+            } else {
+                DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+                WinHttpSetOption(req, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof(policy));
+                WinHttpAddRequestHeaders(req, L"Accept: text/html\r\n", (DWORD)-1L, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
+                if (WinHttpSendRequest(req, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+                    WinHttpReceiveResponse(req, nullptr)) {
+                    status = UpdateResponseStatus(req);
+                    if (status >= 300 && status < 400) {
+                        wchar_t loc[1024] = {};
+                        DWORD len = sizeof(loc) - sizeof(wchar_t);
+                        if (WinHttpQueryHeaders(req, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, loc, &len, WINHTTP_NO_HEADER_INDEX)) {
+                            loc[std::min<size_t>(len / sizeof(wchar_t), ARRAYSIZE(loc) - 1)] = L'\0';
+                            ok = UpdateExtractReleaseTag(UpdateNarrowAscii(loc), tag);
+                        }
+                    } else if (status == 200) {
+                        std::string body;
+                        char buf[8192];
+                        for (;;) {
+                            DWORD got = 0;
+                            if (!WinHttpReadData(req, buf, (DWORD)sizeof(buf), &got) || got == 0) break;
+                            if (body.size() + got > 512u * 1024u) break;
+                            body.append(buf, got);
+                            if (UpdateExtractReleaseTag(body, tag)) { ok = true; break; }
+                        }
+                    }
+                    if (!ok) err = L"latest release tag not found";
+                } else {
+                    err = L"network error";
+                }
+            }
+        }
+    }
+    if (req) WinHttpCloseHandle(req);
+    if (connect) WinHttpCloseHandle(connect);
+    WinHttpCloseHandle(session);
+    if (!ok && err == L"latest release tag not found" && status != 0 && (status < 200 || status >= 400))
+        err = L"update server returned " + std::to_wstring(status);
+    return ok;
+}
+
 // ---- check / download / apply ---------------------------------------------
 struct UpdateCheckResult {
     UpdatePhase phase = UpdatePhase::Failed;
@@ -519,63 +637,85 @@ static void UpdateApplyDownloaded(UpdateEdition ed, const std::wstring& version,
 
 static UpdateCheckResult UpdateRunCheck(UpdateEdition ed, const std::wstring& currentVersion) {
     UpdateCheckResult r;
-    HINTERNET session = UpdateOpenSession();
-    if (!session) {
-        r.message = L"Could not check for updates \u00B7 WinHTTP unavailable";
-        return r;
-    }
-    std::string body;
-    std::wstring err;
-    if (!UpdateHttpGetText(session, kUpdateApiUrl, body, err)) {
-        WinHttpCloseHandle(session);
-        r.message = L"Could not check for updates \u00B7 " + err;
-        return r;
-    }
     std::string tag;
-    if (!UpdateJsonStringField(body, "tag_name", tag) || tag.empty()) {
+    std::wstring tagErr;
+    bool haveTag = UpdateGetLatestTag(tag, tagErr);
+    std::string body;
+    bool haveApiJson = false;
+    if (!haveTag) {
+        // Fallback: the GitHub REST API (anonymous quota: 60 checks per hour per IP).
+        HINTERNET session = UpdateOpenSession();
+        if (!session) {
+            r.message = L"Could not check for updates \u00B7 WinHTTP unavailable";
+            return r;
+        }
+        std::wstring err;
+        int status = 0;
+        if (!UpdateHttpGetText(session, kUpdateApiUrl, body, err, &status)) {
+            WinHttpCloseHandle(session);
+            if (status == 403 || status == 429)
+                r.message = L"Could not check for updates \u00B7 GitHub is limiting requests from this network, try again later";
+            else
+                r.message = L"Could not check for updates \u00B7 " + err;
+            return r;
+        }
         WinHttpCloseHandle(session);
-        r.message = L"Could not read the latest release";
-        return r;
+        if (!UpdateJsonStringField(body, "tag_name", tag) || tag.empty()) {
+            r.message = L"Could not read the latest release";
+            return r;
+        }
+        haveTag = true;
+        haveApiJson = true;
     }
     const std::wstring latest = UpdateCleanVersion(UpdateWidenAscii(tag));
     r.latestVersion = latest;
     if (UpdateCompareVersions(UpdateParseVersion(latest), UpdateParseVersion(currentVersion)) <= 0) {
-        WinHttpCloseHandle(session);
         r.phase = UpdatePhase::UpToDate;
         r.message = L"Tray Network Meter " + currentVersion + L" is up to date";
         return r;
     }
     const std::wstring assetName = UpdateAssetName(ed, latest);
     std::string url;
-    const std::string assetAscii(assetName.begin(), assetName.end());
-    if (!UpdateFindAssetUrl(body, assetAscii, url)) {
-        WinHttpCloseHandle(session);
-        r.phase = UpdatePhase::Failed;
-        r.message = L"Update " + latest + L" has no file for this edition";
-        return r;
+    if (haveApiJson) {
+        const std::string assetAscii(assetName.begin(), assetName.end());
+        if (!UpdateFindAssetUrl(body, assetAscii, url))
+            url.clear();
     }
-    const std::wstring dir = UpdateDir();
-    const std::wstring dest = dir + L"\\" + assetName;
+    const std::wstring dest = UpdateDir() + L"\\" + assetName;
+    std::wstring dlUrl = url.empty() ? UpdateReleaseDownloadUrl(tag, assetName) : UpdateWidenAscii(url);
     r.phase = UpdatePhase::Downloading;
     r.message = L"Update " + latest + L" available \u00B7 downloading\u2026";
     UpdateSetState(r.phase, latest, r.message, L"");
-    if (!UpdateEnsureDir(dir)) {
-        WinHttpCloseHandle(session);
+    if (!UpdateEnsureDir(UpdateDir())) {
         r.phase = UpdatePhase::Failed;
         r.message = L"Could not create the update folder";
         return r;
     }
-    if (!UpdateDownloadFile(session, UpdateWidenAscii(url), dest, ed, err)) {
-        WinHttpCloseHandle(session);
+    HINTERNET dlSession = UpdateOpenSession();
+    if (!dlSession) {
+        r.phase = UpdatePhase::Failed;
+        r.message = L"Could not check for updates \u00B7 WinHTTP unavailable";
+        return r;
+    }
+    std::wstring err;
+    bool downloaded = UpdateDownloadFile(dlSession, dlUrl, dest, ed, err);
+    if (!downloaded && haveApiJson) {
+        // API asset URL failed: try the deterministic releases/download URL.
+        const std::wstring alt = UpdateReleaseDownloadUrl(tag, assetName);
+        if (alt != dlUrl) {
+            dlUrl = alt;
+            downloaded = UpdateDownloadFile(dlSession, dlUrl, dest, ed, err);
+        }
+    }
+    WinHttpCloseHandle(dlSession);
+    if (!downloaded) {
         r.phase = UpdatePhase::Failed;
         r.message = L"Update download failed \u00B7 " + err;
         return r;
     }
-    WinHttpCloseHandle(session);
     UpdateApplyDownloaded(ed, latest, dest, r);
     return r;
 }
-
 static void UpdateRunCheckAndPublish(bool manual) {
     {
         std::lock_guard<std::mutex> lock(g_updateMx);

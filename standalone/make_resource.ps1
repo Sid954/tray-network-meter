@@ -1,6 +1,6 @@
 param(
     [string]$Out = "standalone\build\tnm.res.obj",
-    [string]$Version = "1.2.0",
+    [string]$Version = "1.2.1",
     [string]$Only = "",
     [string]$FileDescription = "Tray Network Meter",
     [string]$InternalName = "TrayNetworkMeter",
@@ -17,7 +17,7 @@ param(
 # ---------------------------------------------------------------------------
 # Windhawk's clang toolchain ships no windres/rc, so this script builds the resource
 # section by hand: icon (drawn from the app's DrawBrandMark shapes), application
-# manifest (PerMonitorV2, longPathAware, asInvoker, Win10/11), VERSIONINFO 1.2.0.
+# manifest (PerMonitorV2, longPathAware, asInvoker, Win10/11), VERSIONINFO 1.2.1.
 # Output is an x86_64 COFF object with two sections in MinGW's resource layout
 # (.rsrc$01 directory tree with ADDR32NB relocations into .rsrc$02 data), which
 # lld links directly.
